@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<!-- No network access at all: no fetch, no XHR, no external scripts, fonts or images. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="theme-color" content="#2563eb">
+<meta name="description" content="Bus Crowd: an offline colour-matching traffic puzzle. No adverts, no purchases, no tracking.">
+<title>Bus Crowd</title>
+<style>
+/*STYLE*/
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="hud">
+    <button class="iconbtn" id="btnPause" aria-label="Pause"><svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1.5" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1.5" fill="currentColor"/></svg></button>
+    <div id="lvlBox"><div id="lvlName">Level 1</div><div id="lvlSub">Moves 0</div></div>
+    <div class="coinpill" aria-label="Coins"><span class="coin"></span><span id="coinTxt">0</span></div>
+  </div>
+  <div id="tip" role="status" aria-live="polite"></div>
+  <canvas id="cv" aria-label="Car park, boarding bays and passenger queue"></canvas>
+  <div id="boosters"></div>
+  <div id="overlay" role="dialog" aria-modal="true"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+<script>
+/*CORE*/
+</script>
+<script>
+/*GAME*/
+</script>
+</body>
+</html>
