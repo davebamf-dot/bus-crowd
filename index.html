@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <!-- No network access at all: no fetch, no XHR, no external scripts, fonts or images. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; worker-src blob:; form-action 'none'; base-uri 'none'">
 <meta name="theme-color" content="#2563eb">
 <meta name="description" content="Bus Crowd: an offline colour-matching traffic puzzle. No adverts, no purchases, no tracking.">
 <title>Bus Crowd</title>
@@ -111,14 +111,19 @@ button:focus{outline:none}button:focus-visible{outline:3px solid var(--gold);out
   <div id="overlay" role="dialog" aria-modal="true"></div>
   <div id="toast" role="status" aria-live="polite"></div>
 </div>
-<script>
+<script id="core">
 // ===================== CORE: rules, solver, generator, levels =====================
 // Pure logic, no DOM. Loaded by the game and by the Node test script.
+// Geometry: the car park is w x h units. Each bus is a rectangle with a centre (x, y), one of
+// 8 headings (0 = up, then clockwise in 45 degree steps) and a length of 2, 3 or 4 units.
+// A bus can leave when the strip it sweeps through on its way out touches no other bus that is
+// still there. Buses never move except to leave, so "who blocks whom" is worked out once.
 'use strict';
 const COLOUR_KEYS = 'RBGYPOKC';
-const DIR_V = { U: [0, -1], R: [1, 0], D: [0, 1], L: [-1, 0] };
-const DIRS = 'URDL';
-const CAP_BY_LEN = { 2: 4, 3: 6, 4: 10 };
+const S2 = Math.SQRT1_2;
+const DV = [[0, -1], [S2, -S2], [1, 0], [S2, S2], [0, 1], [-S2, S2], [-1, 0], [-S2, -S2]];
+const CAP_BY_LEN = { 2: 12, 3: 18, 4: 30 };
+const BUS_W = 0.78, BUS_GAP = 0.14;
 
 function mulberry32(a) {
   return function () {
@@ -137,39 +142,64 @@ const rint = (rng, a, b) => a + Math.floor(rng() * (b - a + 1));
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 function shuffleArr(rng, a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 
-// Cells of a bus whose FRONT (nose) is at x,y, body extending backwards.
-function busCells(x, y, dir, len, w) {
-  const [dx, dy] = DIR_V[dir]; const out = [];
-  for (let i = 0; i < len; i++) out.push((y - dy * i) * w + (x - dx * i));
+// ---------- Oriented rectangles ----------
+function makeBox(x, y, d, len, w) { const [ux, uy] = DV[d]; return { x, y, ux, uy, hl: len / 2, hw: w / 2 }; }
+const busBox = (x, y, d, len) => makeBox(x, y, d, len - BUS_GAP, BUS_W);
+// The strip a bus sweeps through when it drives `dist` forward (includes its own body).
+function sweepBox(b, dist) { return { x: b.x + b.ux * dist / 2, y: b.y + b.uy * dist / 2, ux: b.ux, uy: b.uy, hl: b.hl + dist / 2, hw: b.hw }; }
+const moveBox = (b, t) => ({ x: b.x + b.ux * t, y: b.y + b.uy * t, ux: b.ux, uy: b.uy, hl: b.hl, hw: b.hw });
+function boxesOverlap(a, b, m) {
+  m = m || 0;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const ax = [a.ux, a.uy, -a.uy, a.ux, b.ux, b.uy, -b.uy, b.ux];
+  for (let i = 0; i < 8; i += 2) {
+    const nx = ax[i], ny = ax[i + 1];
+    const ra = a.hl * Math.abs(a.ux * nx + a.uy * ny) + a.hw * Math.abs(-a.uy * nx + a.ux * ny);
+    const rb = b.hl * Math.abs(b.ux * nx + b.uy * ny) + b.hw * Math.abs(-b.uy * nx + b.ux * ny);
+    if (Math.abs(dx * nx + dy * ny) > ra + rb + m) return false;
+  }
+  return true;
+}
+function boxCorners(b) {
+  const out = [];
+  for (const [s, t] of [[1, 1], [1, -1], [-1, -1], [-1, 1]]) out.push([b.x + b.ux * b.hl * s - b.uy * b.hw * t, b.y + b.uy * b.hl * s + b.ux * b.hw * t]);
   return out;
+}
+const boxInside = (b, w, h) => boxCorners(b).every(([x, y]) => x >= -0.02 && y >= -0.02 && x <= w + 0.02 && y <= h + 0.02);
+// How far a bus can drive before touching `o` (Infinity if never).
+function contactDist(b, o, far) {
+  if (!boxesOverlap(sweepBox(b, far), o, 0)) return Infinity;
+  let lo = 0, hi = far;
+  for (let i = 0; i < 22; i++) { const mid = (lo + hi) / 2; if (boxesOverlap(sweepBox(b, mid), o, 0)) hi = mid; else lo = mid; }
+  return lo;
 }
 
 // ---------- Hand-made level parser (ASCII maps) ----------
-// map: rows of chars, '.' empty, '#' barrier, letters = bus ids.
-// buses: id -> colour letter + arrow (^ > v <) + optional flags: ? mystery, L1 lock tag, K1 key tag, F3 frozen.
+// map: rows of chars, '.' empty, '#' barrier (cone), letters = bus ids (straight or diagonal runs of 2-4 cells).
+// buses: id -> colour letter + heading + optional flags (? mystery, L1 lock tag, K1 key tag, F3 frozen).
+// Headings use the numeric keypad: 8 up, 9 up-right, 6 right, 3 down-right, 2 down, 1 down-left, 4 left, 7 up-left
+// (^ > v < also work).
+const HEADING = { '8': 0, '^': 0, '9': 1, '6': 2, '>': 2, '3': 3, '2': 4, 'v': 4, '1': 5, '4': 6, '<': 6, '7': 7 };
 function parseHand(def) {
   const rows = def.map, h = rows.length, w = rows[0].length;
   const cells = {}, barriers = [];
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const ch = rows[y][x];
     if (ch === '.') continue;
-    if (ch === '#') { barriers.push([x, y]); continue; }
+    if (ch === '#') { barriers.push([x + 0.5, y + 0.5]); continue; }
     (cells[ch] = cells[ch] || []).push([x, y]);
   }
   const buses = [];
   for (const id of Object.keys(def.buses)) {
     const spec = def.buses[id];
-    const c = COLOUR_KEYS.indexOf(spec[0]);
-    const dir = { '^': 'U', '>': 'R', 'v': 'D', '<': 'L' }[spec[1]];
-    const cs = cells[id];
-    if (!cs || c < 0 || !dir) throw new Error('Bad bus ' + id);
-    const [dx, dy] = DIR_V[dir];
+    const c = COLOUR_KEYS.indexOf(spec[0]), d = HEADING[spec[1]], cs = cells[id];
+    if (!cs || c < 0 || d === undefined) throw new Error('Bad bus ' + id);
+    const sx = Math.sign(Math.round(DV[d][0] * 2)), sy = Math.sign(Math.round(DV[d][1] * 2));
     let front = cs[0];
-    for (const p of cs) if (p[0] * dx + p[1] * dy > front[0] * dx + front[1] * dy) front = p;
-    const b = { x: front[0], y: front[1], dir, len: cs.length, c };
-    const want = busCells(b.x, b.y, dir, b.len, w).sort().join();
-    const got = cs.map(p => p[1] * w + p[0]).sort().join();
-    if (want !== got || !CAP_BY_LEN[b.len]) throw new Error('Bus ' + id + ' is not a straight 2-4 cell bus along its arrow');
+    for (const p of cs) if (p[0] * sx + p[1] * sy > front[0] * sx + front[1] * sy) front = p;
+    const want = []; for (let i = 0; i < cs.length; i++) want.push((front[0] - sx * i) + ',' + (front[1] - sy * i));
+    if (want.sort().join() !== cs.map(p => p[0] + ',' + p[1]).sort().join() || !CAP_BY_LEN[cs.length]) throw new Error('Bus ' + id + ' must be a straight run of 2-4 cells along its heading');
+    const b = { x: cs.reduce((s, p) => s + p[0] + 0.5, 0) / cs.length, y: cs.reduce((s, p) => s + p[1] + 0.5, 0) / cs.length, d, len: cs.length, c };
     const rest = spec.slice(2); let m;
     if (rest.includes('?')) b.mystery = true;
     if ((m = /L(\d)/.exec(rest))) b.lock = +m[1];
@@ -178,80 +208,93 @@ function parseHand(def) {
     buses.push(b);
   }
   return {
-    w, h, bays: def.bays || 5, buses, barriers, tunnels: def.tunnels || [],
-    queue: [...def.queue.replace(/\s/g, '')].map(ch => COLOUR_KEYS.indexOf(ch)),
+    w, h, bays: 4, window: def.window || 16, buses, barriers, tunnels: def.tunnels || [],
+    queue: [...def.queue.replace(/\s/g, '')].flatMap(ch => { const c = COLOUR_KEYS.indexOf(ch); return [c, c, c]; }),
     hidden: [], moveLimit: def.moveLimit || 0, tip: def.tip || null, hints: !!def.hints,
   };
 }
 
 // ---------- Compile a level into a fast static structure ----------
 function compile(lv) {
-  const { w, h } = lv, N = w * h;
-  const wall = new Uint8Array(N);
-  for (const [x, y] of lv.barriers) wall[y * w + x] = 1;
+  const { w, h } = lv, far = w + h + 6;
+  const walls = lv.barriers.map(([x, y]) => makeBox(x, y, 0, 0.7, 0.7));
   const buses = [];
   const mk = (b, tunnel, ti) => ({
-    id: buses.length, x: b.x, y: b.y, dir: b.dir, len: b.len, c: b.c, cap: CAP_BY_LEN[b.len],
-    cells: busCells(b.x, b.y, b.dir, b.len, w), mystery: !!b.mystery, lock: b.lock || 0, key: b.key || 0,
-    frozen: b.frozen || 0, tunnel, ti,
+    id: buses.length, x: b.x, y: b.y, d: b.d, len: b.len, c: b.c, cap: CAP_BY_LEN[b.len], box: busBox(b.x, b.y, b.d, b.len),
+    mystery: !!b.mystery, lock: b.lock || 0, key: b.key || 0, frozen: b.frozen || 0, tunnel, ti,
   });
   for (const b of lv.buses) buses.push(mk(b, -1, 0));
   const tunnels = [];
   (lv.tunnels || []).forEach((t, tIdx) => {
-    wall[t.y * w + t.x] = 2;
-    const [dx, dy] = DIR_V[t.dir]; const ids = [];
+    walls.push(makeBox(t.x, t.y, 0, 0.96, 0.96));
+    const [ux, uy] = DV[t.d], ids = [];
     t.buses.forEach((tb, k) => {
       ids.push(buses.length);
-      buses.push(mk({ x: t.x + dx * tb.len, y: t.y + dy * tb.len, dir: t.dir, len: tb.len, c: tb.c }, tIdx, k));
+      buses.push(mk({ x: t.x + ux * (0.5 + tb.len / 2), y: t.y + uy * (0.5 + tb.len / 2), d: t.d, len: tb.len, c: tb.c }, tIdx, k));
     });
-    tunnels.push({ x: t.x, y: t.y, dir: t.dir, cell: t.y * w + t.x, ids });
+    tunnels.push({ x: t.x, y: t.y, d: t.d, ids });
   });
   const keyOf = {};
   for (const b of buses) if (b.key) keyOf[b.key] = b.id;
+  const problems = [];
   for (const b of buses) {
-    const [dx, dy] = DIR_V[b.dir]; const p = [];
-    let x = b.x + dx, y = b.y + dy;
-    while (x >= 0 && y >= 0 && x < w && y < h) { p.push(y * w + x); x += dx; y += dy; }
-    b.path = p;
+    b.path = sweepBox(b.box, far);
+    b.blockers = []; b.spawnBlk = []; b.nbrs = [];
+    for (const o of buses) {
+      if (o === b || (o.tunnel >= 0 && o.tunnel === b.tunnel)) continue;
+      if (boxesOverlap(b.path, o.box, 0.01)) b.blockers.push(o.id);
+      if (boxesOverlap(b.box, o.box, 0.35)) b.nbrs.push(o.id);
+      if (b.tunnel >= 0 && o.tunnel < 0 && boxesOverlap(b.box, o.box, 0.01)) b.spawnBlk.push(o.id);
+      if (b.tunnel < 0 && o.tunnel < 0 && o.id > b.id && boxesOverlap(b.box, o.box, 0)) problems.push('buses ' + b.id + ' and ' + o.id + ' overlap');
+    }
+    if (walls.some(wb => boxesOverlap(b.path, wb, 0.01))) problems.push('bus ' + b.id + ' can never get past a barrier or tunnel');
+    if (!boxInside(b.box, w, h)) problems.push('bus ' + b.id + ' is outside the car park');
   }
-  return { w, h, N, wall, buses, n: buses.length, tunnels, keyOf, queue: lv.queue.slice(), bays: lv.bays };
+  const hid = new Array(lv.queue.length).fill(false); for (const i of lv.hidden || []) hid[i] = true;
+  const S = { w, h, far, walls, buses, n: buses.length, tunnels, keyOf, queue: lv.queue.slice(), hid, bays: lv.bays, K: lv.window || 30, problems };
+  prepQueue(S);
+  return S;
 }
+// Per-colour prefix counts, so "how many of colour c are on the loop" is one subtraction.
+function prepQueue(S) {
+  const Q = S.queue, n = Q.length;
+  S.pre = []; S.occ = [];
+  for (let c = 0; c < 8; c++) { S.pre.push(new Int32Array(n + 1)); S.occ.push([]); }
+  for (let i = 0; i < n; i++) { for (let c = 0; c < 8; c++) S.pre[c][i + 1] = S.pre[c][i]; S.pre[Q[i]][i + 1]++; S.occ[Q[i]].push(i); }
+}
+// Passengers on the loop are the first K who have not boarded yet; the rest wait their turn to join.
+const onLoop = (S, st, c) => S.pre[c][st.tail] - st.m[c];
 
 // ---------- State ----------
 function initState(S, bays) {
-  return { rem: new Uint8Array(S.n), lo: 0, hi: 0, exits: 0, qi: 0, bays: new Array(bays || S.bays).fill(null) };
+  return { rem: new Uint8Array(S.n), lo: 0, hi: 0, exits: 0, qi: 0, m: new Uint16Array(8), tail: Math.min(S.K, S.queue.length), bays: new Array(bays || S.bays).fill(null) };
 }
 function cloneState(st) {
-  return { rem: st.rem.slice(), lo: st.lo, hi: st.hi, exits: st.exits, qi: st.qi, bays: st.bays.map(b => b ? { ...b } : null) };
+  return { rem: st.rem.slice(), lo: st.lo, hi: st.hi, exits: st.exits, qi: st.qi, m: st.m.slice(), tail: st.tail, bays: st.bays.map(b => b ? { ...b } : null) };
 }
-// Grid of bus ids: -1 empty, -2 wall/tunnel. Tunnel buses appear when the space in front of the tunnel is clear.
-function occupancy(S, st) {
-  const occ = new Int16Array(S.N).fill(-1);
-  for (let i = 0; i < S.N; i++) if (S.wall[i]) occ[i] = -2;
-  for (const b of S.buses) { if (b.tunnel >= 0 || st.rem[b.id]) continue; for (const c of b.cells) occ[c] = b.id; }
-  for (const t of S.tunnels) {
-    let nid = -1;
-    for (const id of t.ids) if (!st.rem[id]) { nid = id; break; }
-    if (nid < 0) continue;
-    const b = S.buses[nid];
-    if (b.cells.every(c => occ[c] === -1)) for (const c of b.cells) occ[c] = nid;
-  }
-  return occ;
+// Tunnel buses appear one at a time, once the space in front of the tunnel is clear.
+function isPresent(S, st, id) {
+  if (st.rem[id]) return false;
+  const b = S.buses[id];
+  if (b.tunnel < 0) return true;
+  for (const j of S.tunnels[b.tunnel].ids) { if (j === id) break; if (!st.rem[j]) return false; }
+  for (const j of b.spawnBlk) if (!st.rem[j]) return false;
+  return true;
 }
 // null if the bus can drive out, otherwise why not.
-function blockReason(S, st, occ, id) {
+function blockReason(S, st, id) {
   const b = S.buses[id];
-  if (occ[b.cells[0]] !== id) return 'absent';
+  if (!isPresent(S, st, id)) return 'absent';
   if (b.lock && !st.rem[S.keyOf[b.lock]]) return 'locked';
   if (b.frozen && st.exits < b.frozen) return 'frozen';
-  for (const c of b.path) if (occ[c] !== -1) return 'blocked';
+  for (const j of b.blockers) if (isPresent(S, st, j)) return 'blocked';
   return null;
 }
 const freeBay = st => st.bays.indexOf(null);
 function legalMoves(S, st) {
   if (freeBay(st) < 0) return [];
-  const occ = occupancy(S, st), out = [];
-  for (const b of S.buses) if (!st.rem[b.id] && blockReason(S, st, occ, b.id) === null) out.push(b.id);
+  const out = [];
+  for (const b of S.buses) if (!st.rem[b.id] && blockReason(S, st, b.id) === null) out.push(b.id);
   return out;
 }
 function applyMove(S, st, id, ev) {
@@ -264,19 +307,23 @@ function applyMove(S, st, id, ev) {
   boardAll(S, st, ev);
   return s;
 }
-// Front passenger boards a matching bus (the one with fewest seats left), repeat.
+// Anyone on the loop whose colour matches a bus in a bay gets on (fullest bus first). Each time someone
+// boards, the next waiting passenger steps onto the loop. Within a colour, the earliest in line goes first.
 function boardAll(S, st, ev) {
   const Q = S.queue;
-  while (st.qi < Q.length) {
-    const c = Q[st.qi]; let best = -1, br = 1e9;
+  if (!Q.length) return;
+  for (;;) {
+    let best = -1, br = 1e9;
     for (let s = 0; s < st.bays.length; s++) {
       const b = st.bays[s];
-      if (b && b.c === c && b.fill < b.cap && b.cap - b.fill < br) { br = b.cap - b.fill; best = s; }
+      if (b && b.fill < b.cap && b.cap - b.fill < br && onLoop(S, st, b.c) > 0) { br = b.cap - b.fill; best = s; }
     }
     if (best < 0) break;
-    const b = st.bays[best]; b.fill++;
-    if (ev) ev.push({ t: 'board', slot: best, id: b.id, qi: st.qi, c });
-    st.qi++;
+    const b = st.bays[best], qi = S.occ[b.c][st.m[b.c]];
+    st.m[b.c]++; b.fill++; st.qi++;
+    let enter = -1;
+    if (st.tail < Q.length) { enter = st.tail; st.tail++; }
+    if (ev) ev.push({ t: 'board', slot: best, id: b.id, qi, c: b.c, enter });
     if (b.fill === b.cap) { st.bays[best] = null; if (ev) ev.push({ t: 'depart', slot: best, id: b.id }); }
   }
 }
@@ -285,17 +332,19 @@ function stateKey(st) {
   const arr = [];
   for (const b of st.bays) if (b) arr.push(b.c * 10000 + b.cap * 100 + b.fill);
   arr.sort((a, b) => a - b);
-  return st.lo + ',' + st.hi + ',' + st.qi + '|' + arr.join(',') + '|' + st.bays.length;
+  return st.lo + ',' + st.hi + ',' + st.m.join('.') + '|' + arr.join(',') + '|' + st.bays.length;
 }
-
 // ---------- Solver (memoised DFS with colour-aware move ordering) ----------
 const OUT_OF_BUDGET = { budget: true };
 function makeSolver(S, budget) {
   const memo = new Map(), next = new Map(); let nodes = 0;
   const dist = new Array(8);
   function order(st, moves) {
-    dist.fill(1e6); const Q = S.queue; let found = 0;
-    for (let i = st.qi; i < Q.length && found < 8; i++) if (dist[Q[i]] === 1e6) { dist[Q[i]] = i - st.qi; found++; }
+    const n = S.queue.length;
+    for (let c = 0; c < 8; c++) {
+      const on = onLoop(S, st, c), seen = S.pre[c][st.tail];
+      dist[c] = on > 0 ? -on : seen < S.pre[c][n] ? S.occ[c][seen] - st.tail + 1 : 1e6;
+    }
     const sc = id => dist[S.buses[id].c];
     return moves.sort((a, b) => sc(a) - sc(b) || S.buses[b].cap - S.buses[a].cap);
   }
@@ -334,8 +383,7 @@ function jamRate(S, bays, rng, runs) {
     while (st.exits < S.n) {
       const mv = legalMoves(S, st);
       if (!mv.length) { jams++; break; }
-      const front = S.queue[st.qi];
-      const match = mv.filter(i => S.buses[i].c === front);
+      const match = mv.filter(i => onLoop(S, st, S.buses[i].c) > 0);
       applyMove(S, st, match.length && rng() < 0.7 ? pick(rng, match) : pick(rng, mv), null);
     }
   }
@@ -356,12 +404,13 @@ function earlySafe(S, solver, depth) {
 }
 function classify(m) {
   const slack = m.bays - m.minBays;
-  if (slack <= 0 && m.jamRate >= 0.5) return 'super';
+  if ((slack <= 0 && m.jamRate >= 0.5) || (slack <= 1 && m.jamRate >= 0.85)) return 'super';
   if (slack <= 1 && m.jamRate >= 0.3) return 'hard';
   return 'normal';
 }
 function analyseLevel(lv, rng, opts) {
   const S = compile(lv);
+  if (S.problems.length) return { ok: false, why: 'geometry: ' + S.problems[0] };
   const seats = new Array(8).fill(0), pas = new Array(8).fill(0);
   for (const b of S.buses) seats[b.c] += b.cap;
   for (const c of S.queue) pas[c]++;
@@ -369,7 +418,7 @@ function analyseLevel(lv, rng, opts) {
   const solver = makeSolver(S, (opts && opts.budget) || 60000);
   const r = solver.solvable(initState(S));
   if (r !== true) return { ok: false, why: r === null ? 'budget' : 'unsolvable' };
-  if (!earlySafe(S, solver, 3)) return { ok: false, why: 'early' };
+  // Measure difficulty first (cheap), and only run the costly opening-moves check on levels worth keeping.
   const m = {
     minMoves: S.n, bays: lv.bays,
     minBays: minBaysNeeded(S, lv.bays, 25000),
@@ -377,121 +426,120 @@ function analyseLevel(lv, rng, opts) {
     colours: new Set(S.queue).size,
   };
   m.tier = classify(m);
+  if (opts && opts.want && m.tier !== opts.want) return { ok: false, why: 'tier', metrics: m, S, solver };
+  if (!earlySafe(S, solver, 3)) return { ok: false, why: 'early' };
   return { ok: true, metrics: m };
 }
 
 // ---------- Generator ----------
 function levelParams(L, tier, rng, relax) {
   const P = { w: 6, h: 7, colours: 3, buses: 8, sizes: [2], bays: 5, barriers: 0, mystery: 0, locks: 0, frozen: 0, tunnels: 0,
-    mysteryPass: 0, moveLimit: false, mixK: 2, k0: 2, rampEvery: 3, friendly: 0.6, run: 3, chain: 1.5, follow: 0.6 };
+    mysteryPass: 0, moveLimit: false, winF: 1.3, mixK: 2, k0: 2, rampEvery: 3, friendly: 0.6, run: 8, chain: 1.5, follow: 0.6, diag: 0.25, pack: 0.6 };
   if (L <= 20) {
     const t = Math.max(0, (L - 11) / 9);
-    P.colours = L < 15 ? 3 : 4; P.buses = 8 + Math.round(t * 4); P.sizes = [rng() < 0.5 ? 2 : 3];
+    P.colours = L < 15 ? 3 : 4; P.buses = 8 + Math.round(t * 4); P.winF = 1.3; P.sizes = [rng() < 0.5 ? 2 : 3];
     P.mixK = 2 + (rng() < t ? 1 : 0);
   } else if (L <= 50) {
     const t = (L - 21) / 29;
     P.w = 7; P.h = 8; P.colours = L < 36 ? 4 : 5; P.buses = 12 + Math.round(t * 6); P.sizes = [2, 2, 3, 3, 4];
-    P.barriers = rint(rng, 1, 3); P.mystery = L >= 26 ? rint(rng, 1, 3) : 0; P.mixK = 3; P.friendly = 0.45; P.chain = 2;
+    P.barriers = rint(rng, 1, 3); P.mystery = L >= 26 ? rint(rng, 1, 3) : 0; P.mixK = 3; P.winF = 1.15; P.friendly = 0.45; P.chain = 2;
   } else if (L <= 100) {
     const t = (L - 51) / 49;
     P.w = L < 76 ? 7 : 8; P.h = 9; P.colours = L < 76 ? 5 : 6; P.buses = 16 + Math.round(t * 6); P.sizes = [2, 2, 3, 3, 4];
     P.barriers = rint(rng, 1, 3); P.mystery = rint(rng, 0, 2); P.locks = rint(rng, 1, 2); P.frozen = L >= 56 ? rint(rng, 1, 2) : 0;
-    P.tunnels = L >= 61 && rng() < 0.6 ? 1 : 0; P.bays = (L >= 66 && L % 3 === 0) ? 4 : 5; P.mixK = 3; P.friendly = 0.35; P.chain = 2.5;
+    P.tunnels = L >= 61 && rng() < 0.6 ? 1 : 0; P.mixK = 3; P.winF = 1.0; P.friendly = 0.35; P.chain = 2.5;
   } else {
     const t = Math.min(1, (L - 101) / 150);
     P.w = 8; P.h = 10; P.colours = Math.min(8, 6 + Math.round(t * 2)); P.buses = 20 + Math.round(t * 6); P.sizes = [2, 2, 3, 3, 4];
     P.barriers = rint(rng, 2, 4); P.mystery = rint(rng, 1, 3); P.locks = rint(rng, 1, 3); P.frozen = rint(rng, 1, 2);
-    P.tunnels = rng() < 0.7 ? 1 : 0; P.mysteryPass = rint(rng, 3, 8); P.bays = L % 3 === 0 ? 4 : 5; P.moveLimit = L % 2 === 1;
+    P.tunnels = rng() < 0.7 ? 1 : 0; P.mysteryPass = rint(rng, 9, 24); P.moveLimit = L % 2 === 1; P.winF = 0.9;
     P.mixK = 3; P.friendly = 0.3; P.chain = 3;
   }
-  if (tier !== 'normal') { P.bays = 5; P.rampEvery = 4; }
+  P.bays = 4;
+  if (tier !== 'normal') P.rampEvery = 4;
+  if (tier === 'hard') P.winF *= 0.62;
+  if (tier === 'super') P.winF *= 0.35;
+  if (tier === 'normal' && L > 50) { P.winF *= 1.25; P.mixK = Math.min(P.mixK, 2 + (L % 2)); }
   if (tier === 'hard') { P.mixK = P.bays - 1; P.friendly *= 0.6; P.buses += 2; P.distinct = true; P.colours = Math.max(P.colours, P.bays - 1); }
   if (tier === 'super') { P.mixK = P.bays; P.friendly *= 0.3; P.buses += 3; P.distinct = true; P.colours = Math.max(P.colours, P.bays); }
   if (relax) {
+    P.winF *= 1 + 0.15 * relax;
     if (tier === 'normal') { P.mixK = Math.max(2, P.mixK - relax); P.friendly = Math.min(0.9, P.friendly + 0.15 * relax); }
     else { P.rampEvery += relax; P.buses -= relax; }
   }
   P.colours = Math.max(2, Math.min(P.colours, Math.floor(P.buses / 2)));
-  // Grow the car park so it is never packed more than about 60% full.
+  // How many passengers walk the loop at once, scaled to the average bus size.
+  P.window = Math.max(6, Math.round(P.winF * P.sizes.reduce((a, l) => a + CAP_BY_LEN[l], 0) / P.sizes.length));
+  if (L > 20) P.diag = Math.min(0.4, 0.3 + (L - 20) / 400);
+  // A busy car park: half again as many buses, packed tightly.
+  P.buses = Math.round(P.buses * 1.5);
   const avg = P.sizes.reduce((a, b) => a + b, 0) / P.sizes.length;
-  while (P.w * P.h * 0.6 < P.buses * avg) {
-    if (P.h < 11 && P.h <= P.w + 2) P.h++; else if (P.w < 9) P.w++; else { P.buses--; }
+  while (P.w * P.h * 0.82 < P.buses * avg) {
+    if (P.h < 12 && P.h <= P.w + 3) P.h++; else if (P.w < 9) P.w++; else { P.buses--; }
   }
   return P;
 }
 
 function buildCandidate(P, rng) {
-  const { w, h } = P, N = w * h;
-  const inb = (x, y) => x >= 0 && y >= 0 && x < w && y < h;
-  const wall = new Uint8Array(N), noPath = new Uint8Array(N), reserved = new Uint8Array(N);
+  const { w, h } = P, far = w + h + 6;
+  const walls = [], noPath = [], lanes = [];
   const barriers = [], tunnels = [];
   // Tunnels sit on the outer edge facing inwards; their lane is kept free of barriers and other tunnels.
   for (let t = 0; t < P.tunnels; t++) {
     for (let a = 0; a < 60; a++) {
-      const dir = DIRS[Math.floor(rng() * 4)], [dx, dy] = DIR_V[dir];
+      const d = pick(rng, [0, 2, 4, 6]);
       let x, y;
-      if (dir === 'R') { x = 0; y = rint(rng, 1, h - 2); } else if (dir === 'L') { x = w - 1; y = rint(rng, 1, h - 2); }
-      else if (dir === 'D') { y = 0; x = rint(rng, 1, w - 2); } else { y = h - 1; x = rint(rng, 1, w - 2); }
-      const i = y * w + x;
-      if (wall[i] || reserved[i]) continue;
-      const lane = []; let lx = x + dx, ly = y + dy;
-      while (inb(lx, ly)) { lane.push(ly * w + lx); lx += dx; ly += dy; }
-      if (lane.length < 4 || lane.some(c => wall[c] || reserved[c])) continue;
+      if (d === 2) { x = 0.5; y = rint(rng, 1, h - 2) + 0.5; } else if (d === 6) { x = w - 0.5; y = rint(rng, 1, h - 2) + 0.5; }
+      else if (d === 4) { y = 0.5; x = rint(rng, 1, w - 2) + 0.5; } else { y = h - 0.5; x = rint(rng, 1, w - 2) + 0.5; }
       const count = rint(rng, 2, 3), tb = [];
       const sz = P.sizes.filter(s => s <= 3);
       for (let k = 0; k < count; k++) tb.push({ len: sz.length ? pick(rng, sz) : 2, c: -1 });
       const maxLen = Math.max(...tb.map(b => b.len));
-      wall[i] = 2; reserved[i] = 1;
-      for (const c of lane) reserved[c] = 1;
-      for (let k = 0; k < maxLen; k++) noPath[lane[k]] = 1;
-      tunnels.push({ x, y, dir, buses: tb });
+      const [ux, uy] = DV[d];
+      const spawn = busBox(x + ux * (0.5 + maxLen / 2), y + uy * (0.5 + maxLen / 2), d, maxLen);
+      const lane = sweepBox(spawn, far), tbox = makeBox(x, y, 0, 0.96, 0.96);
+      if (lanes.some(l => boxesOverlap(l, lane, 0.05) || boxesOverlap(l, tbox, 0.05))) continue;
+      walls.push(tbox); noPath.push(spawn); lanes.push(lane);
+      tunnels.push({ x, y, d, buses: tb });
       break;
     }
   }
   for (let k = 0; k < P.barriers; k++) {
     for (let a = 0; a < 40; a++) {
-      const x = rint(rng, 0, w - 1), y = rint(rng, 0, h - 1), i = y * w + x;
-      if (wall[i] || reserved[i]) continue;
-      wall[i] = 1; barriers.push([x, y]); break;
+      const x = rint(rng, 0, w - 1) + 0.5, y = rint(rng, 0, h - 1) + 0.5, bb = makeBox(x, y, 0, 0.7, 0.7);
+      if (walls.some(o => boxesOverlap(o, bb, 0.3)) || lanes.some(l => boxesOverlap(l, bb, 0.05))) continue;
+      walls.push(bb); barriers.push([x, y]); break;
     }
   }
   // Reverse construction: each new bus needs a clear path past the buses already placed,
   // so the reverse of the placement order is always a valid way to empty the car park.
-  const occ = new Int16Array(N).fill(-1), placed = [];
+  const placed = [];
   const nTunnelBuses = tunnels.reduce((s, t) => s + t.buses.length, 0);
   const target = P.buses - nTunnelBuses;
   let fails = 0;
-  while (placed.length < target && fails < 300) {
+  while (placed.length < target && fails < 500) {
     let best = null, bestS = -1;
-    for (let k = 0; k < 16; k++) {
-      const len = pick(rng, P.sizes), dir = DIRS[Math.floor(rng() * 4)], [dx, dy] = DIR_V[dir];
-      const x = rint(rng, 0, w - 1), y = rint(rng, 0, h - 1);
-      const cells = []; let ok = true;
-      for (let j = 0; j < len; j++) {
-        const cx = x - dx * j, cy = y - dy * j;
-        if (!inb(cx, cy)) { ok = false; break; }
-        const c = cy * w + cx;
-        if (occ[c] >= 0 || wall[c]) { ok = false; break; }
-        cells.push(c);
+    for (let k = 0; k < 70; k++) {
+      const len = pick(rng, P.sizes);
+      const d = rng() < P.diag ? pick(rng, [1, 3, 5, 7]) : pick(rng, [0, 2, 4, 6]);
+      const x = rint(rng, 1, w * 2 - 1) / 2, y = rint(rng, 1, h * 2 - 1) / 2;
+      const box = busBox(x, y, d, len);
+      if (!boxInside(box, w, h)) continue;
+      if (walls.some(o => boxesOverlap(o, box, 0.04)) || placed.some(p => boxesOverlap(p.box, box, 0.05))) continue;
+      const path = sweepBox(box, far);
+      if (walls.some(o => boxesOverlap(path, o, 0.02)) || noPath.some(o => boxesOverlap(path, o, 0.02)) || placed.some(p => boxesOverlap(path, p.box, 0.02))) continue;
+      let s = rng(), near = 0;
+      for (const p of placed) {
+        if (boxesOverlap(p.path, box, 0.01)) s += P.chain;
+        if (near < 4 && boxesOverlap(p.box, box, 0.45)) { near++; s += P.pack; }
       }
-      if (!ok) continue;
-      const path = []; let px = x + dx, py = y + dy;
-      while (inb(px, py)) {
-        const c = py * w + px;
-        if (occ[c] >= 0 || wall[c] || noPath[c]) { ok = false; break; }
-        path.push(c); px += dx; py += dy;
-      }
-      if (!ok) continue;
-      let s = rng();
-      for (const pb of placed) if (pb.path.some(c => cells.includes(c))) s += P.chain;
-      if (s > bestS) { bestS = s; best = { x, y, dir, len, cells, path }; }
+      if (s > bestS) { bestS = s; best = { x, y, d, len, box, path }; }
     }
     if (!best) { fails++; continue; }
-    for (const c of best.cells) occ[c] = placed.length;
     placed.push(best);
   }
-  if (placed.length < Math.max(4, target - 2)) return null;
-  const buses = placed.map(p => ({ x: p.x, y: p.y, dir: p.dir, len: p.len, c: 0 }));
+  if (placed.length < Math.max(4, Math.floor(target * 0.8))) return null;
+  const buses = placed.map(p => ({ x: p.x, y: p.y, d: p.d, len: p.len, c: 0 }));
   const exitIdx = i => placed.length - 1 - i; // position in the construction exit order
   // Locks: the key bus always leaves earlier in the construction order.
   let tag = 1;
@@ -517,7 +565,7 @@ function buildCandidate(P, rng) {
     const li = rint(rng, 0, placed.length - 1);
     if (!buses[li].lock && !buses[li].key) buses[li].mystery = true;
   }
-  const lv = { w, h, bays: P.bays, buses, barriers, tunnels, queue: [], hidden: [], moveLimit: 0 };
+  const lv = { w, h, bays: P.bays, window: P.window, buses, barriers, tunnels, queue: [], hidden: [], moveLimit: 0 };
   // Forward simulation of the car park alone to get an exit order (includes tunnel buses).
   const S0 = compile(lv);
   const rank = new Array(S0.n);
@@ -582,22 +630,24 @@ function generateLevel(L, opts) {
   opts = opts || {};
   const target = opts.tier || tierFor(L);
   const base = opts.seed != null ? opts.seed : hashStr('bus-crowd:' + L);
-  let fallback = null, fbDist = 9;
-  const tries = target === 'normal' ? 36 : 60;
+  const spare = [];
+  const tries = target === 'normal' ? 30 : 45;
   for (let attempt = 0; attempt < tries; attempt++) {
     const relax = Math.floor(attempt / (tries / 3));
     const rng = mulberry32((base + Math.imul(attempt, 2654435761)) >>> 0);
     const P = levelParams(L, target, rng, relax);
     const lv = buildCandidate(P, rng);
     if (!lv) continue;
-    const an = analyseLevel(lv, rng);
-    if (!an.ok) continue;
-    lv.metrics = an.metrics; lv.number = L; lv.target = target;
-    if (an.metrics.tier === target) { lv.tier = target; return lv; }
-    const d = Math.abs(TIER_RANK[an.metrics.tier] - TIER_RANK[target]);
-    if (d < fbDist) { fbDist = d; fallback = lv; }
+    const an = analyseLevel(lv, rng, { want: target });
+    lv.number = L; lv.target = target;
+    if (an.ok) { lv.metrics = an.metrics; lv.tier = target; return lv; }
+    if (an.why === 'tier' && spare.length < 6) spare.push({ lv, an, d: Math.abs(TIER_RANK[an.metrics.tier] - TIER_RANK[target]) });
   }
-  if (fallback) { fallback.tier = fallback.metrics.tier; return fallback; } // label honestly
+  // Nothing hit the target: use the closest safe level and label it with the difficulty it actually has.
+  spare.sort((a, b) => a.d - b.d);
+  for (const { lv, an } of spare) if (earlySafe(an.S, an.solver, 3)) { lv.metrics = an.metrics; lv.tier = an.metrics.tier; return lv; }
+  // Still nothing: step down one difficulty and try again (its badge will say so).
+  if (target !== 'normal') { const lv = generateLevel(L, { seed: (base ^ 0x5bd1e995) >>> 0, tier: target === 'super' ? 'hard' : 'normal' }); lv.target = target; return lv; }
   // Last resort: a gentle level built with simple settings (always found quickly).
   for (let a = 0; a < 500; a++) {
     const rng = mulberry32((base ^ 0x9e3779b9) + a);
@@ -613,30 +663,30 @@ function generateLevel(L, opts) {
 // ---------- Ten hand-made levels ----------
 const HAND_LEVELS = [
   { map: ['abcd', 'abcd'], buses: { a: 'Rv', b: 'Bv', c: 'Rv', d: 'Bv' }, queue: 'RRRR BBBB RRRR BBBB', hints: true,
-    tip: 'Tap the glowing bus. It drives to a bay and passengers of its colour hop on.' },
-  { map: ['aa.bb', 'c.e.d', 'c.e.d'], buses: { a: 'R<', b: 'B>', c: 'Rv', d: 'Bv', e: 'R^' }, queue: 'RRRR BBBB RRRR BBBB RRRR', hints: true,
-    tip: 'Buses only drive the way the arrow on the roof points.' },
+    tip: 'Tap the glowing bus. It drives round to a bay and passengers of its colour hop on.' },
+  { map: ['aa..bb', 'c....d', 'c.e..d', '...e..'], buses: { a: 'R<', b: 'B>', c: 'Rv', d: 'Bv', e: 'R3' }, queue: 'RRRR BBBB RRRR BBBB RRRR', hints: true,
+    tip: 'Buses drive the way the arrow on the roof points, even diagonally.' },
   { map: ['.aa..', '.b.cc', '.b.de', '...de'], buses: { a: 'G<', b: 'R^', c: 'B>', d: 'Gv', e: 'Rv' }, queue: 'RRRR GGGG BBBB RRRR GGGG', hints: true,
     tip: 'Something in the way? The bus bumps back. Move the blocking bus first.' },
   { map: ['aaa..', 'b..c.', 'b..c.', 'b..cd', 'eee.d', '....d'], buses: { a: 'R>', b: 'Bv', c: 'Y^', d: 'Rv', e: 'B<' },
-    queue: 'RRRBBBRRRYYYYYYBBBRRRRRRBBBBBB', hints: true, tip: 'Longer buses carry more people: 4, 6 or 10 seats.' },
+    queue: 'RRRBBBRRRYYYYYYBBBRRRRRRBBBBBB', hints: true, tip: 'Longer buses carry more people: 12, 18 or 30 seats.' },
   { map: ['ab.cd', 'ab.cd', '..e..', 'f.e..', 'f....'], buses: { a: 'R^', b: 'Gv', c: 'B^', d: 'Rv', e: 'G^', f: 'B^' },
-    queue: 'RGBRGBRGBRGB RRGGBBRRGGBB', hints: true, tip: 'Only the front passenger can board. Fill several bays to keep the queue moving.' },
-  { map: ['aabb.c', 'd....c', 'd.ee..', 'fgg..h', 'f....h', '......'],
-    buses: { a: 'R<', b: 'B>', c: 'Gv', d: 'G^', e: 'R<', f: 'Bv', g: 'G>', h: 'Rv' }, queue: 'RRRRBBBBRRGGRRGGGGGGBBBBRRRRGGGG',
+    queue: 'RGBRGBRGBRGB RRGGBBRRGGBB', hints: true, tip: 'People walk round the loop. Anyone whose colour matches a bus in a bay hops on. Use several bays at once!' },
+  { map: ['aabb.c', 'd....c', 'd.ee..', 'fgg..h', 'f..i.h', '....i.'],
+    buses: { a: 'R<', b: 'B>', c: 'Gv', d: 'G^', e: 'R<', f: 'Bv', g: 'G>', h: 'Rv', i: 'B7' }, queue: 'RRRRBBBBRRGGRRGGGGGGBBBBRRRRGGGGBBBB',
     tip: 'Some buses block others. Plan your order!' },
-  { map: ['aa.bb.', 'c..d.e', 'c..d.e', 'ff.gg.', 'h..i..', 'h..ijj'],
-    buses: { a: 'R<', b: 'B>', c: 'G^', d: 'Yv', e: 'R^', f: 'B>', g: 'Y>', h: 'Gv', i: 'Rv', j: 'B>' },
-    queue: 'RRBBRRBBGGGGYYYYRRRRBBBBGGYYGGYYRRRRBBBB' },
+  { map: ['aa.bb.', 'c..d.e', 'c..d.e', 'ff.gg.', 'hk.i..', 'h.kijj'],
+    buses: { a: 'R<', b: 'B>', c: 'G^', d: 'Yv', e: 'R^', f: 'B>', g: 'Y>', h: 'Gv', i: 'Rv', j: 'B>', k: 'G3' },
+    queue: 'RRBBRRBBGGGGYYYYRRRRBBBBGGYYGGYYRRRRBBBBGGGG' },
   { map: ['aaa.b.', 'cgggb.', 'c...bd', 'c.eeed', 'fff..d', '...hhh', 'iii...'],
     buses: { a: 'R>', b: 'B^', c: 'G^', d: 'Yv', e: 'R<', f: 'G<', g: 'B>', h: 'Y>', i: 'R>' },
     queue: 'RRRBBBRRRBBBGGGYYYGGGYYYRRRBBBRRRBBBGGGGGGYYYYYYRRRRRR' },
-  { map: ['aab.cc', 'd.b.e.', 'd.ffe.', 'gg..hh', 'i.jj.k', 'i....k', '.ll...'],
-    buses: { a: 'R<', b: 'B^', c: 'G>', d: 'Y^', e: 'R^', f: 'B<', g: 'G>', h: 'Y>', i: 'Rv', j: 'B<', k: 'Gv', l: 'Y>' },
-    queue: 'BBYYBBYYRRGGRRGGYYYYBBBBRRRRGGGGBBBBYYYYRRRRGGGG' },
+  { map: ['aab.cc', 'd.b.e.', 'd.ffe.', 'gg..hh', 'i.jj.k', 'i..m.k', '.ll.m.'],
+    buses: { a: 'R<', b: 'B^', c: 'G>', d: 'Y^', e: 'R^', f: 'B<', g: 'G>', h: 'Y>', i: 'Rv', j: 'B<', k: 'Gv', l: 'Y>', m: 'Y7' },
+    queue: 'BBYYBBYYRRGGRRGGYYYYBBBBRRRRGGGGBBBBYYYYRRRRGGGGYYYY' },
   { map: ['a.bb.cc', 'a.d..e.', 'ffd.ge.', 'h..ig.j', 'h..i..j', 'kk..ll.', '..mm...'],
-    buses: { a: 'R^', b: 'B>', c: 'G>', d: 'Y^', e: 'Rv', f: 'B<', g: 'G^', h: 'Y^', i: 'Rv', j: 'Bv', k: 'G>', l: 'Y>', m: 'R<' },
-    queue: 'RRBBRRBB GYGYGYGY RBGYRBGYRBGYRBGY RRBBGGYYRRBBGGYY RRRR' },
+    buses: { a: 'R^', b: 'B>', c: 'G>', d: 'Y^', e: 'Pv', f: 'B<', g: 'G^', h: 'Y^', i: 'Pv', j: 'Bv', k: 'G>', l: 'Y>', m: 'R<' },
+    queue: 'RRBBRRBB GYGYGYGY PBGYPBGYRBGYRBGY PPBBGGYYPPBBGGYY RRPP', window: 12 },
 ];
 function handLevel(n) {
   const lv = parseHand(HAND_LEVELS[n - 1]);
@@ -654,9 +704,10 @@ function dailyLevel(dateStr) {
 }
 // ===================== END CORE =====================
 if (typeof module !== 'undefined') module.exports = {
-  COLOUR_KEYS, DIR_V, CAP_BY_LEN, mulberry32, hashStr, parseHand, compile, initState, cloneState, occupancy, blockReason,
+  COLOUR_KEYS, DV, CAP_BY_LEN, BUS_W, BUS_GAP, mulberry32, hashStr, parseHand, compile, initState, cloneState, isPresent, blockReason,
+  makeBox, busBox, sweepBox, moveBox, boxesOverlap, boxCorners, contactDist,
   legalMoves, applyMove, boardAll, isWin, stateKey, makeSolver, minBaysNeeded, jamRate, earlySafe, classify, analyseLevel,
-  levelParams, buildCandidate, generateLevel, handLevel, dailyLevel, tierFor, HAND_LEVELS,
+  levelParams, buildCandidate, prepQueue, onLoop, generateLevel, handLevel, dailyLevel, tierFor, HAND_LEVELS,
 };
 
 </script>
@@ -770,14 +821,13 @@ const PALETTES = {
 const COLOUR_NAMES = ['Red', 'Blue', 'Green', 'Yellow', 'Purple', 'Orange', 'Pink', 'Cyan'];
 const SYMBOL_NAMES = ['circle', 'triangle', 'square', 'diamond', 'star', 'cross', 'heart', 'hexagon'];
 const STATIONS = {
-  day: { name: 'Sunny Day', price: 0, bg: '#bfe3f2', kerb: '#a3b1be', park: '#5b6573', line: 'rgba(255,255,255,.14)', bay: '#4a5563', bayLine: '#facc15', plat: '#e8dcc6', tile: 'rgba(0,0,0,.05)', edge: '#facc15', text: '#14212e' },
-  night: { name: 'Night Lights', price: 150, bg: '#14213a', kerb: '#33415c', park: '#252f40', line: 'rgba(160,200,255,.12)', bay: '#1d2533', bayLine: '#fde047', plat: '#3b4660', tile: 'rgba(255,255,255,.05)', edge: '#fde047', text: '#e8eef6' },
-  seaside: { name: 'Seaside', price: 250, bg: '#8fd3e8', kerb: '#e9d7a8', park: '#6b7a86', line: 'rgba(255,255,255,.16)', bay: '#56636f', bayLine: '#ffffff', plat: '#f3e2b3', tile: 'rgba(160,120,60,.09)', edge: '#38bdf8', text: '#14212e' },
+  day: { name: 'Sunny Day', price: 0, bg: '#9bd774', grass2: '#88c862', road: '#4b5563', roadLine: '#f8fafc', kerb: '#e7e5e4', park: '#6f7683', park2: '#666d7a', parkLine: 'rgba(255,255,255,.3)', bay: '#5a626f', bayLine: '#facc15', plat: '#efe3cc', tile: 'rgba(120,90,50,.13)', rope: '#c0262d', walk: '#f8f1e3', post: '#475569', text: '#14212e', tree: '#3f9b4a', tree2: '#5cbf63', trunk: '#7c5a3a' },
+  night: { name: 'Night Lights', price: 150, bg: '#1d3a2b', grass2: '#183224', road: '#1c2230', roadLine: '#cbd5e1', kerb: '#64748b', park: '#323a4a', park2: '#2c3443', parkLine: 'rgba(170,200,255,.22)', bay: '#262d3b', bayLine: '#fde047', plat: '#3b4660', tile: 'rgba(255,255,255,.07)', rope: '#a78bfa', walk: '#4a5674', post: '#cbd5e1', text: '#e8eef6', tree: '#2b5d3e', tree2: '#367a50', trunk: '#4b3a2a' },
+  seaside: { name: 'Seaside', price: 250, bg: '#f1dca2', grass2: '#e6cd88', road: '#5b6470', roadLine: '#ffffff', kerb: '#ffffff', park: '#7d8a97', park2: '#75828f', parkLine: 'rgba(255,255,255,.32)', bay: '#5f6b78', bayLine: '#ffffff', plat: '#cdeffc', tile: 'rgba(14,116,144,.12)', rope: '#0284c7', walk: '#e8f7fd', post: '#f8fafc', text: '#14212e', tree: '#16a34a', tree2: '#4ade80', trunk: '#a16207' },
 };
 const BUS_SKINS = { classic: { name: 'Classic', price: 0 }, retro: { name: 'Retro Stripe', price: 150 }, coach: { name: 'Luxury Coach', price: 250 } };
 const PAL = () => SAVE.settings.cb ? PALETTES.cb : PALETTES.std;
 const TH = () => STATIONS[SAVE.skin.station] || STATIONS.day;
-const ROT = { U: 0, R: Math.PI / 2, D: Math.PI, L: -Math.PI / 2 };
 let PATS = null;
 function makePatterns(c) {
   PATS = [];
@@ -888,6 +938,14 @@ function drawBus(c, x, y, bw, bl, rot, col, o) {
     c.fillStyle = '#fff'; c.font = '900 ' + Math.round(bw * 0.62) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
     c.lineWidth = bw * 0.08; c.strokeStyle = '#4b5563'; c.strokeText('?', 0, T + bl * 0.55); c.fillText('?', 0, T + bl * 0.55);
     if (o.arrow !== false && !o.seats) { arrowPath(c, 0, T + bw * 0.62, bw * 0.16); c.fillStyle = '#fff'; c.fill(); }
+  } else if (o.seats && o.cap > 10) {
+    const top = T + bw * 0.42, avail = bl - bw * 0.42 - bw * 0.1, f = clamp(o.fill / o.cap, 0, 1);
+    rr(c, L + bw * 0.16, top, bw * 0.68, avail, bw * 0.12); c.fillStyle = 'rgba(0,0,0,.25)'; c.fill();
+    if (f > 0) { rr(c, L + bw * 0.16, top + avail * (1 - f), bw * 0.68, avail * f, bw * 0.12); c.fillStyle = 'rgba(255,255,255,.85)'; c.fill(); }
+    c.save(); c.rotate(-rot); c.font = '900 ' + Math.round(clamp(bw * 0.34, 8, 15)) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.lineWidth = 3; c.strokeStyle = shade(base, -0.5); c.strokeText(o.fill + '/' + o.cap, 0, bw * 0.15); c.fillStyle = '#fff'; c.fillText(o.fill + '/' + o.cap, 0, bw * 0.15);
+    c.restore();
+    drawSym(c, col, 0, T + bw * 0.21, bw * 0.1, '#fff', inkDark);
   } else if (o.seats) {
     const cap = o.cap, rows = cap / 2, top = T + bw * 0.42, avail = bl - bw * 0.42 - bw * 0.1;
     const sz = Math.min(bw * 0.3, (avail / rows) * 0.78), gapY = avail / rows;
@@ -916,16 +974,34 @@ function drawBus(c, x, y, bw, bl, rot, col, o) {
   if (o.lock) { c.save(); c.translate(0, T + bl * 0.66); c.rotate(-rot); drawLock(c, 0, 0, bw * 0.42, o.lock); c.restore(); }
   c.restore();
 }
-function drawPassenger(c, x, y, s, col, hidden, alpha) {
-  if (alpha != null && alpha < 1) { c.save(); c.globalAlpha = alpha; }
-  const base = hidden ? '#475569' : PAL()[col];
-  c.fillStyle = 'rgba(0,0,0,.22)'; c.beginPath(); c.ellipse(x, y + s * 0.5, s * 0.34, s * 0.11, 0, 0, 7); c.fill();
-  rr(c, x - s * 0.3, y - s * 0.08, s * 0.6, s * 0.58, s * 0.24); c.fillStyle = base; c.fill();
-  c.lineWidth = Math.max(1, s * 0.06); c.strokeStyle = hidden ? '#1e293b' : shade(base, -0.4); c.stroke();
-  c.beginPath(); c.arc(x, y - s * 0.28, s * 0.2, 0, 7); c.fillStyle = hidden ? '#64748b' : shade(base, 0.45); c.fill(); c.stroke();
-  if (hidden) { c.fillStyle = '#fff'; c.font = '900 ' + Math.round(s * 0.42) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, y + s * 0.2); }
-  else drawSym(c, col, x, y + s * 0.2, s * 0.13, '#fff', 'rgba(0,0,0,.45)');
-  if (alpha != null && alpha < 1) c.restore();
+// A little person seen from the side. `phase` drives the walk cycle; `facing` is 1 (right) or -1 (left).
+function drawPassenger(c, x, y, s, col, hidden, alpha, phase, moving, facing) {
+  const a = alpha == null ? 1 : alpha;
+  if (a <= 0.01) return;
+  phase = phase || 0; facing = facing || 1;
+  if (a < 1) { c.save(); c.globalAlpha *= a; }
+  const base = hidden ? '#475569' : PAL()[col], dark = hidden ? '#1e293b' : shade(base, -0.45);
+  const sw = moving ? Math.sin(phase) : 0, yy = y - (moving ? Math.abs(Math.cos(phase)) * s * 0.07 : 0);
+  c.fillStyle = 'rgba(0,0,0,.2)'; c.beginPath(); c.ellipse(x, y + s * 0.5, s * 0.28, s * 0.08, 0, 0, 7); c.fill();
+  c.lineCap = 'round'; c.strokeStyle = dark; c.lineWidth = s * 0.13;
+  const hip = yy + s * 0.2, leg = s * 0.3;
+  c.beginPath();
+  c.moveTo(x - s * 0.06, hip); c.lineTo(x - s * 0.06 + sw * leg * 0.55 * facing, hip + leg);
+  c.moveTo(x + s * 0.06, hip); c.lineTo(x + s * 0.06 - sw * leg * 0.55 * facing, hip + leg);
+  c.stroke();
+  c.lineWidth = s * 0.1; c.strokeStyle = shade(base, -0.25);
+  c.beginPath(); c.moveTo(x, yy - s * 0.04); c.lineTo(x - sw * s * 0.2 * facing, yy + s * 0.2); c.stroke();
+  rr(c, x - s * 0.23, yy - s * 0.15, s * 0.46, s * 0.42, s * 0.17); c.fillStyle = base; c.fill();
+  c.lineWidth = Math.max(1, s * 0.06); c.strokeStyle = dark; c.stroke();
+  c.lineWidth = s * 0.1; c.strokeStyle = shade(base, -0.1);
+  c.beginPath(); c.moveTo(x, yy - s * 0.04); c.lineTo(x + sw * s * 0.2 * facing, yy + s * 0.2); c.stroke();
+  c.lineCap = 'butt';
+  c.beginPath(); c.arc(x + facing * s * 0.03, yy - s * 0.33, s * 0.19, 0, 7); c.fillStyle = hidden ? '#64748b' : shade(base, 0.5); c.fill();
+  c.lineWidth = Math.max(1, s * 0.06); c.strokeStyle = dark; c.stroke();
+  c.fillStyle = dark; c.beginPath(); c.arc(x + facing * s * 0.12, yy - s * 0.35, Math.max(0.8, s * 0.03), 0, 7); c.fill();
+  if (hidden) { c.fillStyle = '#fff'; c.font = '900 ' + Math.round(s * 0.36) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText('?', x, yy + s * 0.07); }
+  else drawSym(c, col, x, yy + s * 0.06, s * 0.11, '#fff', 'rgba(0,0,0,.45)');
+  if (a < 1) c.restore();
 }
 
 // ---------- DOM ----------
@@ -942,11 +1018,36 @@ function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add
 // ---------- Game state ----------
 const G = { S: null, st: null, lv: null, mode: 'level', num: 1, V: [], walkers: [], parts: [], fx: [], slotFree: [], boardStart: [],
   tBoard: 0, busyUntil: 0, pendingEnd: null, endShown: false, moves: 0, history: [], revealed: new Set(), extraUsed: false,
-  liftMode: false, qv: 0, vf: 0, hintId: -1, hintKey: '', active: false, lastFrame: 0, boostersUsed: 0 };
+  liftMode: false, rot: 0, loopIdx: [], rk: new Map(), enterAt: new Map(), cev: [], visTail: 0, waitF: 0, hintId: -1, hintKey: '', active: false, lastFrame: 0, boostersUsed: 0, walkPhase: 0, qMoving: false };
 const levelCache = new Map();
 function getLevel(n) {
   if (!levelCache.has(n)) levelCache.set(n, n <= HAND_LEVELS.length ? handLevel(n) : generateLevel(n));
   return levelCache.get(n);
+}
+// Big levels take a moment to build, so they are built on a background thread (made from this page's own
+// code, no network) and the next level is prepared while you play the current one.
+const LV_WAIT = new Map();
+let LV_WORKER = null;
+try {
+  const src = $('core').textContent + '\nonmessage = e => { const n = e.data.n; try { postMessage({ n, lv: generateLevel(n) }); } catch (err) { postMessage({ n, err: String(err) }); } };';
+  LV_WORKER = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  LV_WORKER.onmessage = e => {
+    const { n, lv } = e.data;
+    if (lv) levelCache.set(n, lv);
+    const cb = LV_WAIT.get(n); LV_WAIT.delete(n);
+    if (typeof cb === 'function') cb(lv || null);
+  };
+  LV_WORKER.onerror = () => { LV_WORKER = null; for (const [n, cb] of LV_WAIT) if (typeof cb === 'function') { LV_WAIT.delete(n); try { cb(getLevel(n)); } catch (err) { cb(null); } } };
+} catch (e) { LV_WORKER = null; }
+function prefetchLevel(n) {
+  if (!LV_WORKER || n <= HAND_LEVELS.length || levelCache.has(n) || LV_WAIT.has(n)) return;
+  LV_WAIT.set(n, true); LV_WORKER.postMessage({ n });
+}
+function getLevelAsync(n, cb) {
+  if (levelCache.has(n) || n <= HAND_LEVELS.length || !LV_WORKER) { let lv = null; try { lv = getLevel(n); } catch (e) { /* reported below */ } cb(lv); return; }
+  const had = LV_WAIT.has(n);
+  LV_WAIT.set(n, lv => cb(lv || (() => { try { return getLevel(n); } catch (e) { return null; } })()));
+  if (!had) LV_WORKER.postMessage({ n });
 }
 function todayStr() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 const busy = t => { if (t > G.busyUntil) G.busyUntil = t; };
@@ -954,9 +1055,9 @@ const busy = t => { if (t > G.busyUntil) G.busyUntil = t; };
 function beginLevel() {
   const lv = G.lv;
   G.S = compile(lv); G.st = initState(G.S);
-  G.moves = 0; G.history = []; G.revealed = new Set(); G.extraUsed = false; G.liftMode = false; G.boostersUsed = 0;
-  G.walkers = []; G.parts = []; G.fx = []; G.boardStart = []; G.tBoard = 0; G.busyUntil = 0; G.pendingEnd = null; G.endShown = false;
-  G.qv = 0; G.vf = 0; G.hintKey = ''; G.hintId = -1; G.active = true;
+  G.moves = 0; G.history = []; G.revealed = new Set(); G.extraUsed = 0; G.liftMode = false; G.boostersUsed = 0;
+  G.walkers = []; G.parts = []; G.fx = []; G.tBoard = 0; G.busyUntil = 0; G.pendingEnd = null; G.endShown = false;
+  G.hintKey = ''; G.hintId = -1; G.active = true;
   G.slotFree = new Array(G.st.bays.length).fill(0);
   rebuildVisuals(true);
   hideScreen(); layout(); hud();
@@ -964,19 +1065,19 @@ function beginLevel() {
 }
 // Snap all visuals to the logical state (used at start, after Undo).
 function rebuildVisuals(fresh) {
-  const S = G.S, st = G.st, occ = occupancy(S, st), now = nowS();
-  G.V = S.buses.map(b => ({ phase: 'park' }));
+  const S = G.S, st = G.st, now = nowS();
+  G.V = S.buses.map(() => ({ phase: 'park' }));
   for (const b of S.buses) {
     const v = G.V[b.id];
-    if (!st.rem[b.id]) { v.phase = occ[b.cells[0]] === b.id ? 'park' : 'hidden'; continue; }
+    if (!st.rem[b.id]) { v.phase = isPresent(S, st, b.id) ? 'park' : 'hidden'; continue; }
     const slot = st.bays.findIndex(x => x && x.id === b.id);
     if (slot < 0) { v.phase = 'gone'; continue; }
-    Object.assign(v, { phase: 'out', slot, t0: now - 2, t1: now - 2, tArr: now - 2, tDep: Infinity, fills: new Array(st.bays[slot].fill).fill(-1), exit: null, from: null });
+    Object.assign(v, { phase: 'out', slot, t0: now - 2, tArr: now - 2, tDep: Infinity, fills: new Array(st.bays[slot].fill).fill(-1), route: null, lift: false });
   }
   G.walkers = []; G.tBoard = now; G.busyUntil = now;
   G.slotFree = st.bays.map(b => b ? Infinity : 0);
-  G.boardStart = []; for (let i = 0; i < st.qi; i++) G.boardStart[i] = -1;
-  G.qv = st.qi; if (fresh) G.vf = st.qi;
+  if (fresh) G.rot = 0;
+  crowdReset();
 }
 function hud() {
   const lv = G.lv;
@@ -988,73 +1089,255 @@ function hud() {
   $('coinTxt').textContent = SAVE.coins;
   renderBoosters();
 }
-function setTip(t) { const el = $('tip'); el.textContent = t; el.classList.toggle('show', !!t); requestAnimationFrame(layout); }
+function setTip(t) { const el = $('tip'); el.textContent = t; el.classList.toggle('show', !!t); }
+
+// ---------- Paths (polylines walked or driven at constant speed) ----------
+function mkPath(pts) {
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  return { pts, cum, L: cum[cum.length - 1] };
+}
+function pathAt(p, s) {
+  const { pts, cum } = p;
+  if (s <= 0) return pts[0].slice();
+  if (s >= p.L) return pts[pts.length - 1].slice();
+  let i = 1; while (cum[i] < s) i++;
+  const k = (s - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1);
+  return [lerp(pts[i - 1][0], pts[i][0], k), lerp(pts[i - 1][1], pts[i][1], k)];
+}
+// Heading (canvas rotation, 0 = nose up) found by looking a little behind and ahead, so turns are smooth.
+function pathRot(p, s, d) {
+  const a = pathAt(p, Math.max(0, s - d)), b = pathAt(p, Math.min(p.L, s + d));
+  return Math.atan2(b[0] - a[0], -(b[1] - a[1]));
+}
+function arcPts(out, cx, cy, r, a0, a1, n) { for (let i = 1; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; out.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]); } }
 
 // ---------- Layout ----------
+let BG = null;
 function layout() {
   const r = cv.getBoundingClientRect();
   VW = r.width; VH = r.height; DPR = Math.min(2.5, window.devicePixelRatio || 1);
   cv.width = Math.max(1, Math.round(VW * DPR)); cv.height = Math.max(1, Math.round(VH * DPR));
   if (!PATS) makePatterns(ctx);
-  if (!G.S) return;
-  const S = G.S, pad = 12, bayN = G.st.bays.length;
-  // Give the car park whatever is left after the bays and at least three rows of queue.
-  const baysH0 = clamp(VH * 0.16, 72, 120), qMin = 2.5 * 30 * 1.18 + 36;
-  const parkMax = Math.max(VH * 0.45, VH - baysH0 - qMin - 20);
-  const cell = Math.floor(Math.min((VW - pad * 2 - 14) / S.w, (parkMax - 18) / S.h, 64));
+  if (!G.S || VW < 10 || VH < 10) return;
+  const S = G.S, pad = 8, bayN = G.st.bays.length;
+  // Top to bottom: passenger queue, boarding bays, then the road-ringed car park gets everything else.
+  const qH = clamp(VH * 0.24, 120, 220);
+  const baysH = clamp(VH * 0.13, 62, 100);
+  const parkTop = qH + baysH + 2;
+  const availH = VH - parkTop - 4, availW = VW - pad * 2;
+  const cell = Math.floor(Math.min(availW / (S.w + 1.8), availH / (S.h + 1.8), 64));
+  const rw = cell * 0.85;
   const gridW = cell * S.w, gridH = cell * S.h;
-  const gx = Math.round((VW - gridW) / 2), gy = 12;
-  const baysY = gy + gridH + 14;
-  const baysH = baysH0;
-  const slotW = Math.min((VW - pad * 2) / bayN, 96);
-  const bx0 = (VW - slotW * bayN) / 2;
-  const qy = baysY + baysH + 6, qh = VH - qy - 4;
-  const sp = clamp(Math.min(cell * 0.62, (VW - pad * 2) / 11), 22, 40);
-  const perRow = Math.max(6, Math.floor((VW - pad * 2 - 16) / sp));
-  const rowH = sp * 1.18;
-  const rows = Math.max(1, Math.floor((qh - 30) / rowH));
-  const qx = (VW - perRow * sp) / 2;
-  LAY = { pad, cell, gridW, gridH, gx, gy, baysY, baysH, slotW, bx0, bayN, qx, qy: qy + 8, qh, sp, perRow, rowH, rows };
+  const gx = Math.round((VW - gridW) / 2), gy = Math.round(parkTop + rw + 5);
+  const roadY = gy - 5 - rw / 2;
+  const loop = { x0: gx - 5 - rw / 2, y0: roadY, x1: gx + gridW + 5 + rw / 2, y1: gy + gridH + 5 + rw / 2, r: rw * 0.9 };
+  const slotW = Math.min((VW - pad * 2) / bayN, 92), bx0 = (VW - slotW * bayN) / 2;
+  const sp = clamp(VW / 30, 11, 17), lh = sp * 1.5;
+  const qx0 = pad + 2, qx1 = VW - pad - 2, qy0 = 4, qy1 = qH - 8;
+  const nL = Math.max(2, Math.floor((qy1 - qy0) / lh));
+  LAY = { pad, cell, rw, gridW, gridH, gx, gy, roadY, loop, baysY: qH, baysH, slotW, bx0, bayN, qx0, qx1, qy0, qy1, sp, lh, nL };
+  LAY.qPath = buildQueuePath(); LAY.loopPath = buildLoopPath();
+  renderBG();
 }
 window.addEventListener('resize', () => requestAnimationFrame(layout));
 if (window.ResizeObserver) new ResizeObserver(() => layout()).observe(cv);
-const cellC = i => [LAY.gx + (i % G.S.w + 0.5) * LAY.cell, LAY.gy + (Math.floor(i / G.S.w) + 0.5) * LAY.cell];
 function busGeo(b) {
-  const a = cellC(b.cells[0]), z = cellC(b.cells[b.cells.length - 1]);
-  return { x: (a[0] + z[0]) / 2, y: (a[1] + z[1]) / 2, w: LAY.cell * 0.78, l: LAY.cell * b.len - LAY.cell * 0.16, rot: ROT[b.dir] };
+  return { x: LAY.gx + b.x * LAY.cell, y: LAY.gy + b.y * LAY.cell, w: LAY.cell * BUS_W, l: LAY.cell * (b.len - BUS_GAP), rot: b.d * Math.PI / 4 };
 }
-const slotPos = s => [LAY.bx0 + (s + 0.5) * LAY.slotW, LAY.baysY + LAY.baysH * 0.44];
-const bayBusW = () => Math.min(LAY.slotW * 0.6, LAY.baysH * 0.4);
-const bayBusL = len => LAY.baysH * [0, 0, 0.5, 0.62, 0.74][len];
-function queuePos(d) {
-  const { qx, qy, sp, perRow, rowH } = LAY;
-  const p = i => { const r = Math.floor(i / perRow), ci = i % perRow, col = r % 2 === 0 ? ci : perRow - 1 - ci; return [qx + col * sp + sp / 2, qy + r * rowH + rowH / 2]; };
-  if (d <= 0) { const a = p(0); return [a[0] + d * sp, a[1]]; }
-  const i = Math.floor(d), f = d - i, a = p(i), b = p(i + 1);
-  return [lerp(a[0], b[0], f), lerp(a[1], b[1], f)];
+const slotPos = s => [LAY.bx0 + (s + 0.5) * LAY.slotW, LAY.baysY + LAY.baysH * 0.5];
+const bayBusW = () => Math.min(LAY.slotW * 0.6, LAY.baysH * 0.46);
+const bayBusL = len => LAY.baysH * [0, 0, 0.66, 0.78, 0.9][len];
+// The queue snakes back and forth between ropes. s = 0 is the front, where people leave to board.
+function buildQueuePath() {
+  const { qx0, qx1, qy0, qy1, sp } = LAY, m = sp * 0.95;
+  const x0 = qx0 + m, x1 = qx1 - m, y0 = qy0 + m * 0.85, y1 = qy1 - m * 0.6, R = (y1 - y0) / 2, cx = (x0 + x1) / 2;
+  const pts = [[cx, y1], [x0 + R, y1]];
+  arcPts(pts, x0 + R, y0 + R, R, Math.PI / 2, Math.PI * 1.5, 14);
+  pts.push([x1 - R, y0]);
+  arcPts(pts, x1 - R, y0 + R, R, -Math.PI / 2, Math.PI / 2, 14);
+  pts.push([cx, y1]);
+  const p = mkPath(pts);
+  Object.assign(p, { x0, x1, y0, y1, R, cx });
+  const inf = { x0: x0 + sp * 1.2, x1: x1 - sp * 1.2, y0: y0 + sp * 1.25, y1: y1 - sp * 0.85, gx: sp * 0.82, gy: sp * 0.95 };
+  inf.cols = Math.max(4, Math.floor((inf.x1 - inf.x0) / inf.gx)); inf.rows = Math.max(1, Math.floor((inf.y1 - inf.y0) / inf.gy));
+  inf.x0 += ((inf.x1 - inf.x0) - inf.cols * inf.gx) / 2;
+  p.inf = inf;
+  return p;
+}
+// Centre line of the road round the car park, clockwise from the top-left.
+function buildLoopPath() {
+  const { x0, y0, x1, y1, r } = LAY.loop, pts = [[x0 + r, y0]];
+  pts.push([x1 - r, y0]); arcPts(pts, x1 - r, y0 + r, r, -Math.PI / 2, 0, 6);
+  pts.push([x1, y1 - r]); arcPts(pts, x1 - r, y1 - r, r, 0, Math.PI / 2, 6);
+  pts.push([x0 + r, y1]); arcPts(pts, x0 + r, y1 - r, r, Math.PI / 2, Math.PI, 6);
+  pts.push([x0, y0 + r]); arcPts(pts, x0 + r, y0 + r, r, Math.PI, Math.PI * 1.5, 6);
+  return mkPath(pts);
+}
+function loopParam(x, y) {
+  const p = LAY.loopPath; let best = 0, bd = 1e9;
+  for (let i = 1; i < p.pts.length; i++) {
+    const [ax, ay] = p.pts[i - 1], [bx, by] = p.pts[i], dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy || 1;
+    const k = clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0, 1), d = Math.hypot(ax + dx * k - x, ay + dy * k - y);
+    if (d < bd) { bd = d; best = p.cum[i - 1] + k * (p.cum[i] - p.cum[i - 1]); }
+  }
+  return best;
+}
+// Route for a bus leaving the car park: straight out onto the ring road, round the shorter way, then up into its bay.
+function exitRoute(b, slot) {
+  const g = busGeo(b), [ux, uy] = DV[b.d], { x0, y0, x1, y1, r } = LAY.loop, lp = LAY.loopPath;
+  let t = 1e9;
+  if (ux > 1e-6) t = Math.min(t, (x1 - g.x) / ux); if (ux < -1e-6) t = Math.min(t, (x0 - g.x) / ux);
+  if (uy > 1e-6) t = Math.min(t, (y1 - g.y) / uy); if (uy < -1e-6) t = Math.min(t, (y0 - g.y) / uy);
+  const P = [g.x + ux * t, g.y + uy * t];
+  const [bx, by] = slotPos(slot), qx = clamp(bx, x0 + r, x1 - r);
+  const sP = loopParam(P[0], P[1]), sQ = qx - (x0 + r), L = lp.L;
+  const fwd = (sQ - sP + L) % L, back = L - fwd, pts = [[g.x, g.y], P];
+  const dir = fwd <= back ? 1 : -1, dist = Math.min(fwd, back);
+  for (let s = 0; s < dist; s += LAY.rw * 0.4) pts.push(pathAt(lp, ((sP + dir * s) % L + L) % L));
+  pts.push([qx, y0], [bx, y0], [bx, by]);
+  return mkPath(pts);
+}
+const QF = () => [LAY.qPath.cx, LAY.qPath.y1];
+const walkDur = slot => { const [bx, by] = slotPos(slot), f = QF(); return clamp(0.35 + Math.hypot(bx - f[0], by - f[1]) / (LAY.sp * 30), 0.4, 0.75); };
+
+// Everything that never moves is painted once into an offscreen canvas.
+function renderBG() {
+  BG = BG || document.createElement('canvas');
+  BG.width = cv.width; BG.height = cv.height;
+  const c = BG.getContext('2d'); c.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const T = TH(), L = LAY, rnd = mulberry32(12345);
+  c.fillStyle = T.bg; c.fillRect(0, 0, VW, VH);
+  for (let i = 0; i < 260; i++) { c.fillStyle = T.grass2; c.beginPath(); c.ellipse(rnd() * VW, rnd() * VH, 2 + rnd() * 5, 1 + rnd() * 2, 0, 0, 7); c.fill(); }
+  // passenger plaza
+  c.fillStyle = 'rgba(0,0,0,.12)'; rr(c, 4, 2, VW - 8, L.baysY + 2, 14); c.fill();
+  c.fillStyle = T.plat; rr(c, 4, 0, VW - 8, L.baysY, 14); c.fill();
+  c.strokeStyle = T.tile; c.lineWidth = 1; c.beginPath();
+  for (let x = 4 + L.sp * 0.75; x < VW - 4; x += L.sp * 0.75) { c.moveTo(x, 2); c.lineTo(x, L.baysY - 2); }
+  for (let y = L.sp * 0.75; y < L.baysY; y += L.sp * 0.75) { c.moveTo(6, y); c.lineTo(VW - 6, y); }
+  c.stroke();
+  drawRopes(c, T);
+  // bus station bays
+  const n = L.bayN, bw = L.slotW * n + 12, bxl = L.bx0 - 6;
+  c.fillStyle = T.bay; c.fillRect(bxl, L.baysY - 2, bw, L.roadY - L.baysY + 2);
+  c.fillStyle = T.edge || T.bayLine; c.fillRect(bxl, L.baysY - 3, bw, 4);
+  for (let s = 0; s <= n; s++) {
+    const x = L.bx0 + s * L.slotW;
+    c.strokeStyle = s > G.lv.bays ? '#22c55e' : T.bayLine; c.lineWidth = 3;
+    c.beginPath(); c.moveTo(x, L.baysY + 4); c.lineTo(x, L.baysY + L.baysH - 6); c.stroke();
+  }
+  c.fillStyle = 'rgba(255,255,255,.55)'; c.font = '800 11px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'bottom';
+  for (let s = 0; s < n; s++) c.fillText(s >= G.lv.bays ? '+' : String(s + 1), L.bx0 + (s + 0.5) * L.slotW, L.baysY + L.baysH - 2);
+  // roads: a full-width road past the bays and a ring round the car park
+  const lp = L.loopPath;
+  const strokeRoads = (w, col, dash) => {
+    c.strokeStyle = col; c.lineWidth = w; c.lineJoin = 'round'; c.setLineDash(dash || []);
+    c.beginPath(); lp.pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.stroke();
+    c.beginPath(); c.moveTo(-10, L.roadY); c.lineTo(VW + 10, L.roadY); c.stroke();
+    c.setLineDash([]);
+  };
+  strokeRoads(L.rw + 8, T.kerb); strokeRoads(L.rw, T.road); strokeRoads(2, T.roadLine, [L.rw * 0.35, L.rw * 0.35]);
+  // trees on the verges
+  const tree = (x, y, s) => {
+    c.fillStyle = 'rgba(0,0,0,.18)'; c.beginPath(); c.ellipse(x + s * 0.15, y + s * 0.5, s * 0.6, s * 0.22, 0, 0, 7); c.fill();
+    c.fillStyle = T.trunk; c.fillRect(x - s * 0.08, y, s * 0.16, s * 0.45);
+    for (const [ox, oy, rr2, col] of [[0, -0.1, 0.5, T.tree], [-0.25, 0.05, 0.36, T.tree], [0.25, 0.05, 0.36, T.tree], [-0.1, -0.25, 0.26, T.tree2]]) {
+      c.fillStyle = col; c.beginPath(); c.arc(x + ox * s, y + oy * s, rr2 * s, 0, 7); c.fill();
+    }
+  };
+  const edgeL = L.loop.x0 - L.rw / 2 - 6, edgeR = L.loop.x1 + L.rw / 2 + 6, bottom = L.loop.y1 + L.rw / 2 + 6;
+  for (let y = L.roadY + L.rw * 1.2; y < bottom; y += L.cell * 1.3) {
+    if (edgeL > 4) tree(edgeL - Math.min(edgeL, L.cell) * 0.45, y + rnd() * 8, L.cell * 0.7);
+    if (VW - edgeR > 4) tree(edgeR + Math.min(VW - edgeR, L.cell) * 0.45, y + rnd() * 8, L.cell * 0.7);
+  }
+  for (let x = L.cell * 0.4; bottom + L.cell * 0.5 < VH && x < VW; x += L.cell * 1.2) tree(x + rnd() * 10, bottom + L.cell * 0.4 + rnd() * 6, L.cell * 0.7);
+  // the car park itself
+  c.fillStyle = T.kerb; rr(c, L.gx - 5, L.gy - 5, L.gridW + 10, L.gridH + 10, 10); c.fill();
+  c.fillStyle = T.park; rr(c, L.gx - 1, L.gy - 1, L.gridW + 2, L.gridH + 2, 7); c.fill();
+  for (let i = 0; i < L.gridW * L.gridH / 60; i++) { c.fillStyle = rnd() < 0.5 ? T.park2 : 'rgba(255,255,255,.04)'; c.fillRect(L.gx + rnd() * L.gridW, L.gy + rnd() * L.gridH, 2, 2); }
+  c.strokeStyle = T.parkLine; c.lineWidth = 1.2; c.setLineDash([3, 6]); c.beginPath();
+  for (let x = 1; x < G.S.w; x++) { c.moveTo(L.gx + x * L.cell, L.gy + 3); c.lineTo(L.gx + x * L.cell, L.gy + L.gridH - 3); }
+  for (let y = 1; y < G.S.h; y++) { c.moveTo(L.gx + 3, L.gy + y * L.cell); c.lineTo(L.gx + L.gridW - 3, L.gy + y * L.cell); }
+  c.stroke(); c.setLineDash([]);
+  c.strokeStyle = T.parkLine; c.lineWidth = 2; c.beginPath();
+  for (let x = 0; x <= G.S.w; x++) { const px = L.gx + x * L.cell; c.moveTo(px, L.gy); c.lineTo(px, L.gy + L.cell * 0.25); c.moveTo(px, L.gy + L.gridH); c.lineTo(px, L.gy + L.gridH - L.cell * 0.25); }
+  for (let y = 0; y <= G.S.h; y++) { const py = L.gy + y * L.cell; c.moveTo(L.gx, py); c.lineTo(L.gx + L.cell * 0.25, py); c.moveTo(L.gx + L.gridW, py); c.lineTo(L.gx + L.gridW - L.cell * 0.25, py); }
+  c.stroke();
+  for (const [x, y] of G.lv.barriers) drawCone(c, L.gx + x * L.cell, L.gy + y * L.cell, L.cell * 0.8);
+}
+function drawRopes(c, T) {
+  const qp = LAY.qPath, w = LAY.sp * 1.5, walk = T.walk || '#f8f1e3';
+  const strokeLoop = (lw, col) => { c.strokeStyle = col; c.lineWidth = lw; c.lineJoin = 'round'; c.beginPath(); qp.pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); c.stroke(); };
+  c.fillStyle = 'rgba(0,0,0,.05)'; rr(c, qp.x0, qp.y0, qp.x1 - qp.x0, qp.y1 - qp.y0, qp.R); c.fill();
+  strokeLoop(w + 8, 'rgba(0,0,0,.12)'); strokeLoop(w + 5, T.rope); strokeLoop(w, walk);
+  // little arrows painted on the walkway show the direction people walk
+  c.fillStyle = 'rgba(0,0,0,.09)';
+  for (let s = LAY.sp * 3; s < qp.L - LAY.sp * 2; s += LAY.sp * 6) {
+    const [x, y] = pathAt(qp, s), r = pathRot(qp, s, 2);
+    c.save(); c.translate(x, y); c.rotate(r); c.beginPath(); c.moveTo(0, -4); c.lineTo(4, 3); c.lineTo(-4, 3); c.closePath(); c.fill(); c.restore();
+  }
+  // the gate: a gap in the rope at the bottom, with an arrow down to the bays
+  c.fillStyle = walk; c.fillRect(qp.cx - LAY.sp * 1.3, qp.y1 + w / 2 - 1, LAY.sp * 2.6, 6);
+  c.fillStyle = T.bayLine; c.beginPath(); c.moveTo(qp.cx - 7, qp.y1 + w / 2 + 6); c.lineTo(qp.cx + 7, qp.y1 + w / 2 + 6); c.lineTo(qp.cx, qp.y1 + w / 2 + 13); c.closePath(); c.fill();
+}
+function crowdReset() {
+  const S = G.S, st = G.st, k = new Array(8).fill(0);
+  G.loopIdx = []; G.rk = new Map(); G.enterAt = new Map(); G.cev = [];
+  for (let i = 0; i < st.tail; i++) { const c = S.queue[i]; if (k[c]++ >= st.m[c]) G.loopIdx.push(i); }
+  G.loopIdx.forEach((i, r) => G.rk.set(i, r));
+  G.visTail = st.tail; G.waitF = st.tail;
+}
+function loopPos(dr) {
+  const qp = LAY.qPath, spc = Math.min(qp.L / Math.max(G.S.K, 1), LAY.sp * 1.05);
+  const m = v => ((v % qp.L) + qp.L) % qp.L, p = m(G.rot - dr * spc);
+  const a = pathAt(qp, p), b = pathAt(qp, m(p + 3));
+  return [a[0], a[1], b[0] > a[0] + 0.05 ? 1 : b[0] < a[0] - 0.05 ? -1 : 1];
+}
+function infieldPos(w) {
+  const f = LAY.qPath.inf, at = i => [f.x0 + ((i % f.cols) + 0.5) * f.gx, f.y0 + (Math.floor(i / f.cols) + 0.5) * f.gy];
+  if (w <= 0) return at(0);
+  const i = Math.floor(w), k = w - i, a = at(i), b = at(i + 1);
+  return [lerp(a[0], b[0], k), lerp(a[1], b[1], k)];
+}
+function crowdTick(now, dt) {
+  while (G.cev.length && G.cev[0].t <= now) {
+    const e = G.cev.shift();
+    if (e.type === 'leave') {
+      const idx = G.loopIdx.indexOf(e.i);
+      if (idx >= 0) { const p = loopPos(G.rk.get(e.i)); e.w.from = [p[0], p[1]]; G.loopIdx.splice(idx, 1); G.rk.delete(e.i); }
+    } else {
+      G.enterAt.set(e.i, { t: now, from: infieldPos(e.i - G.waitF) });
+      G.loopIdx.push(e.i); G.rk.set(e.i, G.loopIdx.length - 1); G.visTail++;
+    }
+  }
+  G.loopIdx.forEach((i, r) => { const d = G.rk.get(i); G.rk.set(i, d + clamp(r - d, -dt * 9, dt * 9)); });
+  G.rot += dt * LAY.sp * 1.8;
+  const gap = G.visTail - G.waitF; G.waitF += Math.min(gap, dt * (gap > 10 ? 30 : 10)); G.qMoving = gap > 0.02;
 }
 
 // ---------- Moves ----------
 function snapshot() {
-  return { st: cloneState(G.st), colours: G.S.buses.map(b => b.c), queue: G.S.queue.slice(), moves: G.moves, revealed: [...G.revealed] };
+  return { st: cloneState(G.st), colours: G.S.buses.map(b => b.c), queue: G.S.queue.slice(), hid: G.S.hid.slice(), moves: G.moves, revealed: [...G.revealed] };
 }
+function puff(x, y, n) { for (let i = 0; i < n; i++) G.parts.push({ x: x + (Math.random() - 0.5) * 6, y: y + (Math.random() - 0.5) * 6, vx: (Math.random() - 0.5) * 30, vy: -20 - Math.random() * 25, life: 0.35 + Math.random() * 0.3, t: 0, c: -1, r: 3 + Math.random() * 3 }); }
 function tapBus(id) {
-  const S = G.S, st = G.st, occ = occupancy(S, st), b = S.buses[id], v = G.V[id], now = nowS();
+  const S = G.S, st = G.st, b = S.buses[id], v = G.V[id], now = nowS();
   if (G.liftMode) {
     if (freeBay(st) < 0) { toast('No free bay to lift into'); return; }
     G.liftMode = false; SAVE.boosters.lift--; G.boostersUsed++; persist(); AU.play('booster');
     setTip(G.lv.tip || ''); doMove(id, true); return;
   }
-  const why = blockReason(S, st, occ, id);
+  const why = blockReason(S, st, id);
   if (why === 'locked') { v.shake = now; AU.play('deny'); vibe(20); toast('Locked! The bus with key ' + b.lock + ' must leave first'); return; }
-  if (why === 'frozen') { v.shake = now; AU.play('deny'); vibe(20); toast('Frozen! ' + (b.frozen - st.exits) + ' more bus' + (b.frozen - st.exits === 1 ? '' : 'es') + ' must leave first'); return; }
+  if (why === 'frozen') { const n = b.frozen - st.exits; v.shake = now; AU.play('deny'); vibe(20); toast('Frozen! ' + n + ' more bus' + (n === 1 ? '' : 'es') + ' must leave first'); return; }
   if (freeBay(st) < 0) { v.shake = now; AU.play('deny'); toast('All bays are full'); return; }
   if (why === 'blocked') {
-    let k = 0; for (const c of b.path) { if (occ[c] !== -1) break; k++; }
-    const blocker = occ[b.path[k]];
-    v.bump = { t0: now, dist: k * LAY.cell + LAY.cell * 0.12, k };
-    const hitT = now + 0.1 + k * 0.035;
-    if (blocker >= 0) G.V[blocker].jiggle = hitT;
+    let dmin = Infinity, hit = -1;
+    for (const j of b.blockers) if (isPresent(S, st, j)) { const d = contactDist(b.box, S.buses[j].box, S.far); if (d < dmin) { dmin = d; hit = j; } }
+    if (!isFinite(dmin)) dmin = 0;
+    v.bump = { t0: now, dist: (dmin + 0.06) * LAY.cell, k: dmin };
+    const hitT = now + 0.1 + dmin * 0.035;
+    if (hit >= 0) G.V[hit].jiggle = hitT;
     AU.play('bump', hitT - now); setTimeout(() => vibe(30), (hitT - now) * 1000);
     G.moves++; busy(now + 0.6); hud(); checkEnd(); return;
   }
@@ -1063,34 +1346,28 @@ function tapBus(id) {
 function doMove(id, lift) {
   const S = G.S, st = G.st, b = S.buses[id], v = G.V[id], now = nowS();
   G.history.push(snapshot()); if (G.history.length > 30) G.history.shift();
-  const occBefore = occupancy(S, st);
+  const presentBefore = S.buses.map(o => isPresent(S, st, o.id));
   const ev = [];
   const slot = applyMove(S, st, id, ev);
   if (!lift) G.moves++;
-  const geo = busGeo(b), [dx, dy] = DIR_V[b.dir];
-  const wasHidden = b.mystery && !G.revealed.has(id);
+  const g = busGeo(b);
   G.revealed.add(id);
-  let exit, t1;
-  if (lift) { exit = [geo.x, geo.y - LAY.cell * 0.7]; t1 = now + 0.28; }
-  else {
-    const dist = (b.path.length + b.len * 0.5 + 0.8) * LAY.cell;
-    exit = [geo.x + dx * dist, geo.y + dy * dist]; t1 = now + 0.08 + dist / (LAY.cell * 16);
+  Object.assign(v, { phase: 'out', lift, t0: now, geo: g, slot, fills: [], tDep: Infinity, bump: null, route: null });
+  if (lift) {
+    v.t1 = now + 0.28; v.exit = [g.x, g.y - LAY.cell * 0.7];
+    v.tArr = Math.max(v.t1 + 0.45, G.slotFree[slot] + 0.05);
+  } else {
+    v.route = exitRoute(b, slot);
+    const dur = clamp(v.route.L / (LAY.cell * 12), 0.7, 1.7);
+    v.tArr = Math.max(now + dur, G.slotFree[slot] + 0.05);
+    const [ux, uy] = DV[b.d]; puff(g.x - ux * g.l / 2, g.y - uy * g.l / 2, 5);
   }
-  Object.assign(v, { phase: 'out', lift, t0: now, t1, exit, geo, slot, fills: [], tDep: Infinity, wasHidden, bump: null });
-  v.tArr = Math.max(t1 + 0.38, G.slotFree[slot] + 0.05);
   G.slotFree[slot] = Infinity;
   busy(v.tArr + 0.2);
   AU.play(lift ? 'booster' : 'go'); AU.play('arrive', v.tArr - now);
-  // reveal mystery neighbours
-  for (const c of b.cells) {
-    const x = c % S.w, y = Math.floor(c / S.w);
-    for (const [ax, ay] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const nx = x + ax, ny = y + ay; if (nx < 0 || ny < 0 || nx >= S.w || ny >= S.h) continue;
-      const nid = occBefore[ny * S.w + nx];
-      if (nid >= 0 && nid !== id && S.buses[nid].mystery && !G.revealed.has(nid)) { G.revealed.add(nid); G.V[nid].revealT = now + 0.1; }
-    }
+  for (const nid of b.nbrs) {
+    if (presentBefore[nid] && S.buses[nid].mystery && !G.revealed.has(nid)) { G.revealed.add(nid); G.V[nid].revealT = now + 0.1; }
   }
-  // thaw / unlock feedback
   for (const o of S.buses) {
     if (st.rem[o.id]) continue;
     if (o.frozen && st.exits === o.frozen) { AU.play('crack', 0.15); G.V[o.id].pulse = now; }
@@ -1101,10 +1378,9 @@ function doMove(id, lift) {
   hud(); checkEnd();
 }
 function spawnTunnelVisuals(now) {
-  const occ = occupancy(G.S, G.st);
   for (const b of G.S.buses) {
     const v = G.V[b.id];
-    if (v.phase === 'hidden' && occ[b.cells[0]] === b.id) { v.phase = 'park'; v.spawnT = now + 0.25; busy(now + 0.7); }
+    if (v.phase === 'hidden' && isPresent(G.S, G.st, b.id)) { v.phase = 'park'; v.spawnT = now + 0.25; busy(now + 0.7); }
   }
 }
 function scheduleEvents(ev, now) {
@@ -1112,18 +1388,20 @@ function scheduleEvents(ev, now) {
     if (e.t === 'board') {
       const v = G.V[e.id];
       const start = Math.max(now, G.tBoard, v.tArr);
-      G.tBoard = start + (start - now > 1 ? 0.03 : 0.06); // catch up when the player taps quickly
-      const end = start + 0.3;
-      v.fills.push(end);
-      G.walkers.push({ c: e.c, qi: e.qi, slot: e.slot, id: e.id, t0: start, t1: end, hidden: G.lv.hidden.includes(e.qi) });
-      G.boardStart[e.qi] = start;
-      AU.play('board', end - now); busy(end);
+      G.tBoard = start + (start - now > 1 ? 0.012 : 0.03); // catch up when the player taps quickly
+      const w = { c: e.c, slot: e.slot, id: e.id, t0: start, t1: start + walkDur(e.slot), from: null };
+      G.walkers.push(w);
+      G.cev.push({ t: start, type: 'leave', i: e.qi, w });
+      if (e.enter >= 0) G.cev.push({ t: start, type: 'enter', i: e.enter });
+      v.fills.push(w.t1);
+      if (e.qi % 3 === 0) AU.play('board', w.t1 - now);
+      busy(w.t1);
     } else if (e.t === 'depart') {
       const v = G.V[e.id];
       const last = v.fills.length ? v.fills[v.fills.length - 1] : v.tArr;
-      v.tDep = last + 0.22;
-      G.slotFree[e.slot] = v.tDep + 0.4;
-      AU.play('depart', v.tDep - now); busy(v.tDep + 0.7);
+      v.tDep = last + 0.25;
+      G.slotFree[e.slot] = v.tDep + 0.45;
+      AU.play('depart', v.tDep - now); busy(v.tDep + 0.5);
       G.fx.push({ t: v.tDep, slot: e.slot, c: G.S.buses[e.id].c });
     }
   }
@@ -1137,13 +1415,12 @@ function checkEnd() {
   G.pendingEnd = type;
   if (!type) G.endShown = false;
 }
-
 // ---------- Boosters ----------
 const BOOST = {
   bay: { name: 'Extra Bay', desc: 'Adds one more boarding bay for the rest of this level.' },
   shuffle: { name: 'Shuffle', desc: 'Swaps the colours of buses still in the car park, keeping the level solvable.' },
   lift: { name: 'Lift Out', desc: 'Pick any bus and lift it straight to a bay, ignoring arrows and blockers.' },
-  sort: { name: 'Sort Queue', desc: 'Reorders the next 10 passengers to suit the buses in the bays.' },
+  sort: { name: 'Sort Queue', desc: 'Swaps up to 10 people on the loop for waiting passengers who match your bays.' },
   undo: { name: 'Undo', desc: 'Reverses your last bus move, if nobody has boarded since.' },
 };
 const ICONS = {
@@ -1156,7 +1433,7 @@ const ICONS = {
 function renderBoosters() {
   const el = $('boosters');
   el.innerHTML = BOOSTER_KEYS.map(k => {
-    const n = SAVE.boosters[k] || 0, off = (k === 'bay' && G.extraUsed) || (k === 'undo' && !canUndo());
+    const n = SAVE.boosters[k] || 0, off = (k === 'bay' && G.extraUsed >= 2) || (k === 'undo' && !canUndo());
     return '<button class="bst' + (off ? ' off' : '') + (k === 'lift' && G.liftMode ? ' active' : '') + '" data-b="' + k + '" aria-label="' + BOOST[k].name + ', ' + n + ' left">' +
       ICONS[k] + '<span>' + BOOST[k].name + '</span><span class="cnt' + (n ? '' : ' buy') + '">' + (n || '+') + '</span></button>';
   }).join('');
@@ -1181,8 +1458,8 @@ function useBooster(k, fromEnd) {
 function runBooster(k) {
   const S = G.S, st = G.st, now = nowS();
   if (k === 'bay') {
-    if (G.extraUsed) { toast('Extra Bay already added'); return false; }
-    st.bays.push(null); G.slotFree.push(0); G.extraUsed = true; layout(); toast('Extra bay opened!');
+    if (G.extraUsed >= 2) { toast('No room for more bays'); return false; }
+    st.bays.push(null); G.slotFree.push(0); G.extraUsed++; layout(); toast('Extra bay opened!');
     return true;
   }
   if (k === 'undo') {
@@ -1193,7 +1470,7 @@ function runBooster(k) {
     G.history.pop();
     const bays = st.bays.length;
     G.st = h.st; while (G.st.bays.length < bays) G.st.bays.push(null);
-    S.buses.forEach((b, i) => { b.c = h.colours[i]; }); S.queue = h.queue; G.moves = h.moves; G.revealed = new Set(h.revealed);
+    S.buses.forEach((b, i) => { b.c = h.colours[i]; }); S.queue = h.queue; S.hid = h.hid; prepQueue(S); G.moves = h.moves; G.revealed = new Set(h.revealed);
     rebuildVisuals(false); G.pendingEnd = null;
     return true;
   }
@@ -1203,15 +1480,25 @@ function runBooster(k) {
     return 'pending';
   }
   if (k === 'sort') {
-    const seg = S.queue.slice(st.qi, st.qi + 10);
+    if (now < G.busyUntil - 0.05) { toast('Wait for everyone to settle'); return false; }
+    const Q = S.queue, H = S.hid, cnt = new Array(8).fill(0), bo = [], win = [], rest = [];
+    for (let i = 0; i < Q.length; i++) { const it = [Q[i], H[i]]; if (i >= st.tail) rest.push(it); else if (cnt[Q[i]]++ < st.m[Q[i]]) bo.push(it); else win.push(it); }
     const need = new Array(8).fill(0);
     for (const b of st.bays) if (b) need[b.c] += b.cap - b.fill;
-    const a = [], rest = [];
-    for (const c of seg) { if (need[c] > 0) { a.push(c); need[c]--; } else rest.push(c); }
-    const out = a.concat(rest);
-    if (out.join() === seg.join()) { toast(a.length ? 'The queue is already in the best order' : 'Nobody in the next 10 matches the bays'); return false; }
-    S.queue.splice(st.qi, seg.length, ...out);
+    for (const [c] of win) need[c]--;
+    let swaps = 0;
+    for (let wi = win.length - 1; wi >= 0 && swaps < 10; wi--) {
+      if (st.bays.some(b => b && b.c === win[wi][0])) continue;
+      const ri = rest.findIndex(([c]) => need[c] > 0); if (ri < 0) break;
+      need[rest[ri][0]]--; [win[wi], rest[ri]] = [rest[ri], win[wi]]; swaps++;
+    }
+    if (!swaps) { toast('Nobody waiting matches your bays'); return false; }
+    const all = bo.concat(win, rest);
+    S.queue = all.map(a => a[0]); S.hid = all.map(a => a[1]); prepQueue(S);
+    st.m.fill(0); for (const [c] of bo) st.m[c]++;
+    crowdReset();
     const ev = []; boardAll(S, st, ev); scheduleEvents(ev, now);
+    toast(swaps + ' matching passenger' + (swaps === 1 ? '' : 's') + ' called onto the loop');
     return true;
   }
   if (k === 'shuffle') {
@@ -1247,19 +1534,23 @@ function offerBuy(k, fromEnd) {
 }
 
 // ---------- Input ----------
+function busAt(x, y) {
+  const S = G.S, px = (x - LAY.gx) / LAY.cell, py = (y - LAY.gy) / LAY.cell;
+  let best = -1, bs = 0.2;
+  for (const b of S.buses) {
+    if (G.V[b.id].phase !== 'park') continue;
+    const o = b.box, dx = px - o.x, dy = py - o.y;
+    const along = Math.abs(dx * o.ux + dy * o.uy) - o.hl, perp = Math.abs(-dx * o.uy + dy * o.ux) - o.hw;
+    const s = Math.max(along, perp);
+    if (s < bs) { bs = s; best = b.id; }
+  }
+  return best;
+}
 cv.addEventListener('pointerdown', e => {
   AU.init();
   if (!G.active || !LAY || G.endShown || OV.classList.contains('show')) return;
-  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-  const cx = Math.floor((x - LAY.gx) / LAY.cell), cy = Math.floor((y - LAY.gy) / LAY.cell);
-  if (cx < 0 || cy < 0 || cx >= G.S.w || cy >= G.S.h) return;
-  const occ = occupancy(G.S, G.st);
-  let id = occ[cy * G.S.w + cx];
-  if (id < 0) { // forgiving taps: nearest bus touching this cell's edge
-    let best = 1e9;
-    for (const b of G.S.buses) { if (G.V[b.id].phase !== 'park') continue; const g = busGeo(b); const d = Math.hypot(g.x - x, g.y - y) - LAY.cell * b.len * 0.4; if (d < LAY.cell * 0.35 && d < best) { best = d; id = b.id; } }
-  }
-  if (id >= 0 && G.V[id].phase === 'park') { AU.play('click'); tapBus(id); }
+  const r = cv.getBoundingClientRect(), id = busAt(e.clientX - r.left, e.clientY - r.top);
+  if (id >= 0) { AU.play('click'); tapBus(id); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && G.active && !OV.classList.contains('show')) ACT.pause();
@@ -1276,34 +1567,24 @@ function frame() {
   requestAnimationFrame(frame);
   const now = nowS(), dt = Math.min(0.05, now - (G.lastFrame || now)); G.lastFrame = now;
   if (!VW) layout();
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   const T = TH();
-  ctx.fillStyle = T.bg; ctx.fillRect(0, 0, VW, VH);
-  if (!G.active || !G.S || !LAY) return;
-  while (G.qv < G.S.queue.length && G.boardStart[G.qv] !== undefined && G.boardStart[G.qv] <= now) G.qv++;
-  G.vf += (G.qv - G.vf) * Math.min(1, dt * 10);
-  if (Math.abs(G.qv - G.vf) < 0.002) G.vf = G.qv;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (!G.active || !G.S || !LAY || !BG) { ctx.fillStyle = T.bg; ctx.fillRect(0, 0, VW, VH); return; }
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(BG, 0, 0); ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  crowdTick(now, dt);
   for (let i = G.fx.length - 1; i >= 0; i--) { const f = G.fx[i]; if (now >= f.t) { const p = slotPos(f.slot); burst(p[0], p[1], f.c, 14); G.fx.splice(i, 1); } }
-  drawPark(now, T); drawBays(now, T); drawPlatform(now, T); drawOut(now); drawWalkers(now); drawParts(dt); drawHint(now);
+  drawPark(now); drawOut(now); drawQueue(now); drawWalkers(now); drawParts(dt); drawHint(now);
   if (G.pendingEnd && !G.endShown && now >= G.busyUntil + 0.35) showEnd();
 }
-function drawPark(now, T) {
-  const { gx, gy, cell, gridW, gridH } = LAY, S = G.S, c = ctx;
-  c.fillStyle = T.kerb; rr(c, gx - 7, gy - 7, gridW + 14, gridH + 14, 14); c.fill();
-  c.fillStyle = T.park; rr(c, gx - 2, gy - 2, gridW + 4, gridH + 4, 9); c.fill();
-  c.strokeStyle = T.line; c.lineWidth = 1; c.setLineDash([4, 5]); c.beginPath();
-  for (let x = 1; x < S.w; x++) { c.moveTo(gx + x * cell, gy + 4); c.lineTo(gx + x * cell, gy + gridH - 4); }
-  for (let y = 1; y < S.h; y++) { c.moveTo(gx + 4, gy + y * cell); c.lineTo(gx + gridW - 4, gy + y * cell); }
-  c.stroke(); c.setLineDash([]);
-  for (let i = 0; i < S.N; i++) if (S.wall[i] === 1) { const [x, y] = cellC(i); drawCone(c, x, y, cell * 0.8); }
-  const occ = occupancy(S, G.st);
-  for (const t of S.tunnels) drawTunnel(t, occ, now);
-  if (G.liftMode) { c.fillStyle = 'rgba(253,224,71,.12)'; rr(c, gx - 2, gy - 2, gridW + 4, gridH + 4, 9); c.fill(); }
+function drawPark(now) {
+  const { cell } = LAY, S = G.S, c = ctx;
+  for (const t of S.tunnels) drawTunnel(t);
+  if (G.liftMode) { c.fillStyle = 'rgba(253,224,71,.14)'; rr(c, LAY.gx - 1, LAY.gy - 1, LAY.gridW + 2, LAY.gridH + 2, 7); c.fill(); }
   for (const b of S.buses) {
     const v = G.V[b.id];
     if (v.phase !== 'park') continue;
-    const g = busGeo(b); let x = g.x, y = g.y, alpha = 1, sx = 1, sc = 1;
-    const [dx, dy] = DIR_V[b.dir];
+    const g = busGeo(b), [dx, dy] = DV[b.d];
+    let x = g.x, y = g.y, alpha = 1, sx = 1, sc = 1;
     if (v.bump) {
       const t = now - v.bump.t0, fw = 0.1 + v.bump.k * 0.035, back = 0.22;
       let off = 0;
@@ -1311,136 +1592,121 @@ function drawPark(now, T) {
       x += dx * off; y += dy * off;
     }
     if (v.shake && now - v.shake < 0.35) { const k = (now - v.shake) / 0.35, a = Math.sin(k * Math.PI * 7) * (1 - k) * cell * 0.07; x += -dy * a; y += dx * a; }
-    if (v.jiggle && now > v.jiggle && now - v.jiggle < 0.25) { const k = (now - v.jiggle) / 0.25; const a = Math.sin(k * Math.PI * 5) * (1 - k) * cell * 0.05; x += a; y += a * 0.5; }
+    if (v.jiggle && now > v.jiggle && now - v.jiggle < 0.25) { const k = (now - v.jiggle) / 0.25, a = Math.sin(k * Math.PI * 5) * (1 - k) * cell * 0.05; x += a; y += a * 0.5; }
     if (v.spawnT) {
       const k = clamp((now - v.spawnT) / 0.35, 0, 1);
-      if (k < 1) { const t = S.tunnels[b.tunnel], tc = cellC(t.cell); x = lerp(tc[0], g.x, easeOut(k)); y = lerp(tc[1], g.y, easeOut(k)); alpha = k; }
+      if (k < 1) { const t = S.tunnels[b.tunnel], tx = LAY.gx + t.x * cell, ty = LAY.gy + t.y * cell; x = lerp(tx, g.x, easeOut(k)); y = lerp(ty, g.y, easeOut(k)); alpha = k; }
     }
-    if (v.revealT && now - v.revealT < 0.35) { const k = (now - v.revealT) / 0.35; sx = Math.abs(Math.cos(k * Math.PI)) || 0.02; }
+    if (v.revealT && now - v.revealT < 0.35) sx = Math.abs(Math.cos((now - v.revealT) / 0.35 * Math.PI)) || 0.02;
     if (v.pulse && now - v.pulse < 0.5) sc = 1 + Math.sin((now - v.pulse) / 0.5 * Math.PI) * 0.12;
     const hidden = b.mystery && (!G.revealed.has(b.id) || (v.revealT && now < v.revealT + 0.175));
     const locked = b.lock && !G.st.rem[S.keyOf[b.lock]] ? b.lock : 0;
     const frozen = b.frozen ? Math.max(0, b.frozen - G.st.exits) : 0;
-    drawBus(c, x, y, g.w, g.l, g.rot, b.c, { mystery: hidden, lock: locked, key: b.key, frozen, alpha, sx, scale: sc, glow: G.liftMode });
+    drawBus(ctx, x, y, g.w, g.l, g.rot, b.c, { mystery: hidden, lock: locked, key: b.key, frozen, alpha, sx, scale: sc, glow: G.liftMode });
   }
 }
-function drawTunnel(t, occ, now) {
-  const c = ctx, cell = LAY.cell, [x, y] = cellC(t.cell);
-  c.save(); c.translate(x, y); c.rotate(ROT[t.dir]);
-  c.fillStyle = '#3f3f46'; rr(c, -cell * 0.46, -cell * 0.46, cell * 0.92, cell * 0.92, cell * 0.14); c.fill();
-  c.fillStyle = '#0b0b0f'; c.beginPath(); c.moveTo(-cell * 0.34, cell * 0.46); c.lineTo(-cell * 0.34, -cell * 0.05); c.arc(0, -cell * 0.05, cell * 0.34, Math.PI, 0); c.lineTo(cell * 0.34, cell * 0.46); c.closePath(); c.fill();
+function drawTunnel(t) {
+  const c = ctx, cell = LAY.cell, x = LAY.gx + t.x * cell, y = LAY.gy + t.y * cell;
+  c.save(); c.translate(x, y); c.rotate(t.d * Math.PI / 4);
+  c.fillStyle = '#3f3f46'; rr(c, -cell * 0.48, -cell * 0.48, cell * 0.96, cell * 0.96, cell * 0.14); c.fill();
+  c.fillStyle = '#0b0b0f'; c.beginPath(); c.moveTo(-cell * 0.34, cell * 0.48); c.lineTo(-cell * 0.34, -cell * 0.05); c.arc(0, -cell * 0.05, cell * 0.34, Math.PI, 0); c.lineTo(cell * 0.34, cell * 0.48); c.closePath(); c.fill();
   c.strokeStyle = '#a1a1aa'; c.lineWidth = cell * 0.06; c.stroke();
   c.restore();
-  const waiting = t.ids.filter(id => !G.st.rem[id] && occ[G.S.buses[id].cells[0]] !== id);
+  const waiting = t.ids.filter(id => !G.st.rem[id] && !isPresent(G.S, G.st, id));
   if (waiting.length) {
-    const nb = G.S.buses[waiting[0]], r = cell * 0.24;
-    const bx = x + cell * 0.3, by = y - cell * 0.32;
+    const nb = G.S.buses[waiting[0]], r = cell * 0.24, bx = x + cell * 0.3, by = y - cell * 0.32;
     c.fillStyle = '#fff'; c.beginPath(); c.arc(bx, by, r, 0, 7); c.fill(); c.strokeStyle = '#1f2937'; c.lineWidth = 1.5; c.stroke();
     drawSym(c, nb.c, bx, by, r * 0.62, PAL()[nb.c], 'rgba(0,0,0,.5)');
-    c.fillStyle = '#fff'; c.font = '900 ' + Math.round(cell * 0.24) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
-    c.lineWidth = 3; c.strokeStyle = '#111'; c.strokeText('×' + waiting.length, x - cell * 0.1, y + cell * 0.26); c.fillText('×' + waiting.length, x - cell * 0.1, y + cell * 0.26);
+    c.fillStyle = '#fff'; c.font = '900 ' + Math.round(cell * 0.26) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.lineWidth = 3; c.strokeStyle = '#111'; c.strokeText('×' + waiting.length, x - cell * 0.08, y + cell * 0.24); c.fillText('×' + waiting.length, x - cell * 0.08, y + cell * 0.24);
   }
 }
-function drawBays(now, T) {
-  const c = ctx, { baysY, baysH, slotW, bx0 } = LAY, n = G.st.bays.length;
-  c.fillStyle = T.bay; rr(c, bx0 - 6, baysY, slotW * n + 12, baysH, 12); c.fill();
-  for (let s = 0; s < n; s++) {
-    const x = bx0 + s * slotW;
-    c.strokeStyle = s >= G.lv.bays ? '#22c55e' : T.bayLine; c.lineWidth = 2.5; c.setLineDash(s >= G.lv.bays ? [6, 4] : []);
-    c.beginPath(); c.moveTo(x + 4, baysY + 6); c.lineTo(x + 4, baysY + baysH - 6); if (s === n - 1) { c.moveTo(x + slotW - 4, baysY + 6); c.lineTo(x + slotW - 4, baysY + baysH - 6); } c.stroke();
-    c.setLineDash([]);
+// The crowd: everyone still waiting, spaced along the winding queue path.
+function drawQueue(now) {
+  const c = ctx, S = G.S, Q = S.queue, s = LAY.sp * 1.2, f = LAY.qPath.inf, cap = f.cols * f.rows;
+  // the waiting crowd in the middle (mystery passengers stay hidden until they step onto the loop)
+  const last = Math.min(Q.length, G.visTail + cap + 1);
+  for (let i = last - 1; i >= G.visTail; i--) {
+    const w = i - G.waitF; if (w > cap - 0.5) continue;
+    const [x, y] = infieldPos(w);
+    drawPassenger(c, x, y - s * 0.15 + (G.qMoving ? 0 : Math.sin(now * 2 + i * 1.3) * 0.6), s, Q[i], S.hid[i], 1, now * 9 + i, G.qMoving, i % 2 ? 1 : -1);
   }
-}
-function drawPlatform(now, T) {
-  const c = ctx, { qy, qh, sp, perRow, rows } = LAY;
-  const top = qy - 8;
-  c.fillStyle = T.plat; c.fillRect(0, top, VW, VH - top);
-  c.fillStyle = T.tile; for (let x = 0; x < VW; x += 28) c.fillRect(x, top, 1, VH - top);
-  c.fillStyle = T.edge; c.fillRect(0, top, VW, 5);
-  const Q = G.S.queue, visible = perRow * rows;
-  const start = G.qv, end = Math.min(Q.length, start + visible + 1);
-  for (let i = end - 1; i >= start; i--) {
-    const d = i - G.vf; if (d > visible - 0.5) continue;
-    const [x, y] = queuePos(d);
-    const hidden = G.lv.hidden.includes(i) && i - G.qv >= 3;
-    drawPassenger(c, x, y, sp * 0.95, Q[i], hidden, d > visible - 1.5 ? clamp(visible - 0.5 - d, 0, 1) : 1);
-  }
-  const more = Q.length - start - visible;
-  c.fillStyle = T.text; c.font = '800 13px system-ui,sans-serif'; c.textAlign = 'right'; c.textBaseline = 'bottom';
-  c.fillText((Q.length - G.qv) + ' waiting' + (more > 0 ? ' (+' + more + ' more)' : ''), VW - 10, VH - 4);
-  // front passenger bubble when the queue is stuck
-  if (G.qv < Q.length && G.qv >= G.st.qi && now > G.busyUntil) {
-    const [x, y] = queuePos(G.qv - G.vf), s = sp * 0.95, col = Q[G.qv];
-    const bob = Math.sin(now * 4) * 2, bx = x + s * 0.55, by = y - s * 0.95 + bob;
-    c.fillStyle = '#fff'; c.beginPath(); c.arc(bx, by, s * 0.34, 0, 7); c.fill(); c.beginPath(); c.moveTo(bx - s * 0.2, by + s * 0.22); c.lineTo(bx - s * 0.42, by + s * 0.5); c.lineTo(bx - s * 0.02, by + s * 0.3); c.fill();
-    c.strokeStyle = 'rgba(0,0,0,.25)'; c.lineWidth = 1; c.beginPath(); c.arc(bx, by, s * 0.34, 0, 7); c.stroke();
-    drawSym(c, col, bx, by, s * 0.19, PAL()[col], 'rgba(0,0,0,.5)');
-  }
+  // the line walking round the loop, drawn back to front
+  const items = G.loopIdx.map(i => {
+    let [x, y, fc] = loopPos(G.rk.get(i));
+    const ea = G.enterAt.get(i);
+    if (ea) { const k = (now - ea.t) / 0.5; if (k < 1) { x = lerp(ea.from[0], x, easeIO(k)); y = lerp(ea.from[1], y, easeIO(k)); } else G.enterAt.delete(i); }
+    return { i, x, y, fc };
+  }).sort((a, b) => a.y - b.y);
+  for (const p of items) drawPassenger(c, p.x, p.y - s * 0.2, s, Q[p.i], false, 1, G.rot / (LAY.sp * 0.42) + p.i * 0.8, true, p.fc);
+  const left = Q.length - G.st.qi, more = Q.length - G.visTail - cap;
+  c.font = '800 12px system-ui,sans-serif'; c.textAlign = 'right'; c.textBaseline = 'top';
+  const label = left + ' waiting' + (more > 0 ? ' (+' + more + ' out of sight)' : '');
+  const tw = c.measureText(label).width;
+  c.fillStyle = 'rgba(255,255,255,.88)'; rr(c, VW - tw - 22, 4, tw + 14, 18, 9); c.fill();
+  c.fillStyle = '#14212e'; c.fillText(label, VW - 15, 7);
 }
 function drawOut(now) {
   const S = G.S, c = ctx;
   for (const b of S.buses) {
     const v = G.V[b.id];
-    if (v.phase !== 'out' || now > v.tDep + 0.65) continue;
-    const bay = slotPos(v.slot), bw = bayBusW(), bl = bayBusL(b.len);
-    let x, y, rot, w, l, alpha = 1, sc = 1, seats = false;
+    if (v.phase !== 'out' || now > v.tDep + 1.2) continue;
+    const [bx, by] = slotPos(v.slot), bw = bayBusW(), bl = bayBusL(b.len);
+    let x, y, rot, w = bw, l = bl, alpha = 1, sc = 1, seats = true;
     const fill = v.fills.filter(t => t <= now).length;
-    if (now < v.t1) {
-      const k = clamp((now - v.t0) / (v.t1 - v.t0), 0, 1), g = v.geo;
-      w = g.w; l = g.l; rot = g.rot;
-      if (v.lift) { x = g.x; y = lerp(g.y, v.exit[1], easeOut(k)); sc = 1 + 0.18 * k; }
-      else { x = lerp(g.x, v.exit[0], easeIn(k)); y = lerp(g.y, v.exit[1], easeIn(k)); if (b.dir !== 'D') alpha = clamp((1 - k) / 0.35, 0, 1); }
-    } else if (now < v.tArr) {
-      const k = easeIO(clamp((now - v.t1) / (v.tArr - v.t1), 0, 1)), g = v.geo, [sx, sy] = v.exit;
-      if (v.lift || b.dir === 'D') {
-        const cx2 = v.lift ? (sx + bay[0]) / 2 : sx, cy2 = v.lift ? sy - LAY.cell : (sy + bay[1]) / 2;
-        x = (1 - k) * (1 - k) * sx + 2 * (1 - k) * k * cx2 + k * k * bay[0];
-        y = (1 - k) * (1 - k) * sy + 2 * (1 - k) * k * cy2 + k * k * bay[1];
+    if (now < v.tArr && v.lift) {
+      const g = v.geo;
+      if (now < v.t1) { const k = clamp((now - v.t0) / (v.t1 - v.t0), 0, 1); x = g.x; y = lerp(g.y, v.exit[1], easeOut(k)); sc = 1 + 0.18 * k; w = g.w; l = g.l; rot = g.rot; seats = false; }
+      else {
+        const k = easeIO(clamp((now - v.t1) / (v.tArr - v.t1), 0, 1)), [sx, sy] = v.exit, cx2 = (sx + bx) / 2, cy2 = Math.min(sy, by) - LAY.cell * 2;
+        x = (1 - k) * (1 - k) * sx + 2 * (1 - k) * k * cx2 + k * k * bx; y = (1 - k) * (1 - k) * sy + 2 * (1 - k) * k * cy2 + k * k * by;
         let r0 = g.rot; while (r0 > Math.PI) r0 -= Math.PI * 2;
-        rot = lerp(r0, 0, k); w = lerp(g.w, bw, k); l = lerp(g.l, bl, k);
-        if (v.lift) sc = 1.18 - 0.18 * k;
-      } else {
-        // the bus has left the car park; it comes round and drives into the bay from the nearer side
-        const fromLeft = sx < LAY.gx + LAY.gridW / 2, startX = fromLeft ? -bl : VW + bl;
-        const ke = easeOut(clamp((now - v.t1) / (v.tArr - v.t1), 0, 1));
-        x = lerp(startX, bay[0], ke); y = bay[1] - Math.sin(ke * Math.PI) * LAY.baysH * 0.08;
-        rot = lerp(fromLeft ? Math.PI / 2 : -Math.PI / 2, 0, easeIO(clamp((ke - 0.55) / 0.45, 0, 1)));
-        w = bw; l = bl;
+        rot = lerp(r0, 0, k); w = lerp(g.w, bw, k); l = lerp(g.l, bl, k); sc = 1.18 - 0.18 * k; seats = k > 0.7;
       }
-      seats = k > 0.75;
+    } else if (now < v.tArr && v.route) {
+      const g = v.geo, rt = v.route, k = clamp((now - v.t0) / (v.tArr - v.t0), 0, 1);
+      const s = rt.L * easeIO(k);
+      [x, y] = pathAt(rt, s);
+      rot = s < 2 ? g.rot : pathRot(rt, s, LAY.rw * 0.45);
+      const m = clamp((s / rt.L - 0.72) / 0.28, 0, 1);
+      w = lerp(g.w, bw, m); l = lerp(g.l, bl, m); seats = m > 0.6;
+      if (Math.random() < 0.05) { const [ux, uy] = [Math.sin(rot), -Math.cos(rot)]; puff(x - ux * l / 2, y - uy * l / 2, 1); }
     } else if (now < v.tDep) {
-      x = bay[0]; y = bay[1]; rot = 0; w = bw; l = bl; seats = true;
-      const ta = now - v.tArr; if (ta < 0.3) y -= Math.sin(ta / 0.3 * Math.PI) * 5;
-      if (v.fills.length && now - v.fills[v.fills.length - 1] < 0.15 && fill > 0) sc = 1.04;
+      x = bx; y = by; rot = 0;
+      const ta = now - v.tArr; if (ta < 0.3) y -= Math.sin(ta / 0.3 * Math.PI) * 4;
+      if (v.fills.length && now - v.fills[v.fills.length - 1] < 0.12 && fill > 0) sc = 1.03;
     } else {
-      const k = clamp((now - v.tDep) / 0.6, 0, 1);
-      x = bay[0]; rot = 0; w = bw; l = bl; seats = true;
-      y = bay[1] - easeIn(k) * LAY.baysH * 0.4;
-      sc = k < 0.25 ? 1 + k * 0.5 : (1.125 * (1 - (k - 0.25) / 0.75)); alpha = 1 - easeIn(k);
+      // full: reverse out onto the road, turn and drive off-screen
+      const t = now - v.tDep, side = bx < VW / 2 ? -1 : 1, ex = side < 0 ? -LAY.cell * 4 : VW + LAY.cell * 4;
+      if (t < 0.35) { x = bx; y = lerp(by, LAY.roadY, easeIO(t / 0.35)); rot = 0; }
+      else { const k = clamp((t - 0.35) / 0.8, 0, 1); x = lerp(bx, ex, easeIn(k)); y = LAY.roadY; rot = lerp(0, side * Math.PI / 2, clamp(k / 0.2, 0, 1)); }
     }
     drawBus(c, x, y, w, l, rot, b.c, { seats, fill, cap: b.cap, alpha, scale: sc, mystery: false });
-    if (now >= v.tArr && now < v.tDep) {
-      c.fillStyle = '#fff'; c.font = '800 ' + Math.round(clamp(LAY.slotW * 0.17, 10, 14)) + 'px system-ui,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'top';
-      c.fillText(fill + '/' + b.cap, bay[0], LAY.baysY + LAY.baysH - 15);
-    }
   }
 }
 function drawWalkers(now) {
-  const c = ctx, s = LAY.sp * 0.95;
+  const c = ctx, s = LAY.sp * 1.2, gate = QF();
   G.walkers = G.walkers.filter(w => now <= w.t1);
   for (const w of G.walkers) {
     if (now < w.t0) continue;
-    const k = clamp((now - w.t0) / (w.t1 - w.t0), 0, 1);
-    const [fx, fy] = queuePos(w.qi - G.vf), [tx, ty] = slotPos(w.slot);
-    const x = lerp(fx, tx, easeIO(k)), y = lerp(fy, ty + LAY.baysH * 0.1, easeIO(k)) - Math.sin(k * Math.PI) * s * 0.9;
-    drawPassenger(c, x, y, s * (1 - 0.35 * k), w.c, false, k > 0.85 ? (1 - k) / 0.15 : 1);
+    const k = clamp((now - w.t0) / (w.t1 - w.t0), 0, 1), from = w.from || gate, [tx, ty] = slotPos(w.slot);
+    const door = ty - bayBusL(G.S.buses[w.id].len) * 0.3;
+    // via the gate, then down into the bus
+    let x, y;
+    if (k < 0.5) { const q = easeIn(k / 0.5); x = lerp(from[0], gate[0], q); y = lerp(from[1], gate[1], q); }
+    else { const q = easeOut((k - 0.5) / 0.5); x = lerp(gate[0], tx, q); y = lerp(gate[1], door, q); }
+    drawPassenger(c, x, y - s * 0.2, s * (1 - 0.3 * k), w.c, false, k > 0.85 ? (1 - k) / 0.15 : 1, (now - w.t0) * 24, true, (k < 0.5 ? gate[0] - from[0] : tx - gate[0]) >= 0 ? 1 : -1);
   }
 }
 function drawParts(dt) {
   const c = ctx;
-  for (const p of G.parts) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt; }
+  for (const p of G.parts) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; if (p.c >= 0) p.vy += 420 * dt; else p.r += dt * 8; }
   G.parts = G.parts.filter(p => p.t < p.life);
-  for (const p of G.parts) { c.globalAlpha = 1 - p.t / p.life; c.fillStyle = PAL()[p.c]; c.fillRect(p.x - p.r, p.y - p.r, p.r * 2, p.r * 2); }
+  for (const p of G.parts) {
+    const a = 1 - p.t / p.life;
+    if (p.c < 0) { c.globalAlpha = a * 0.45; c.fillStyle = '#e5e7eb'; c.beginPath(); c.arc(p.x, p.y, p.r, 0, 7); c.fill(); }
+    else { c.globalAlpha = a; c.fillStyle = PAL()[p.c]; c.fillRect(p.x - p.r, p.y - p.r, p.r * 2, p.r * 2); }
+  }
   c.globalAlpha = 1;
 }
 function drawHint(now) {
@@ -1458,7 +1724,6 @@ function drawHint(now) {
   c.beginPath(); c.arc(hx, hy, LAY.cell * 0.16, 0, 7); c.fill(); c.stroke();
   c.beginPath(); c.arc(hx, hy, LAY.cell * 0.16 + 4 + p * 6, 0, 7); c.strokeStyle = 'rgba(255,255,255,' + (1 - p) + ')'; c.stroke();
 }
-
 // ---------- End of level ----------
 function starsFor(moves, min) { return moves <= min ? 3 : moves <= min + Math.max(2, Math.ceil(min * 0.2)) ? 2 : 1; }
 function showEnd() {
@@ -1474,11 +1739,11 @@ function showEnd() {
   const full = freeBay(G.st) < 0;
   const opts = [];
   const add = (k, why) => { const n = SAVE.boosters[k] || 0; opts.push('<button class="btn' + (n ? ' primary' : ' gold') + '" data-act="endBoost" data-arg="' + k + '">' + BOOST[k].name + (n ? ' (' + n + ' left)' : ' · ' + BOOSTER_PRICE + ' coins') + '<div style="font-size:12px;font-weight:600;opacity:.85">' + why + '</div></button>'); };
-  if (!G.extraUsed) add('bay', 'Open one more bay');
+  if (G.extraUsed < 2) add('bay', 'Open one more bay');
   if (canUndo()) add('undo', 'Take back your last move');
-  add('sort', 'Bring matching passengers forward');
+  add('sort', 'Call matching passengers onto the loop');
   if (!full) { add('lift', 'Lift any bus out'); add('shuffle', 'Change the car park colours'); }
-  showOv('<div class="card"><h2>Traffic Jam!</h2><p>' + (full ? 'Every bay is full and the front passenger has no matching bus.' : 'No bus can drive out right now.') + '</p>' +
+  showOv('<div class="card"><h2>Traffic Jam!</h2><p>' + (full ? 'Every bay is full and nobody walking the loop matches those buses.' : 'No bus can drive out right now.') + '</p>' +
     opts.join('') + '<button class="btn" data-act="retry">Retry level</button><button class="btn" data-act="map">Level map</button></div>');
 }
 function onWin() {
@@ -1511,22 +1776,22 @@ function onWin() {
     (lv.daily ? '<button class="btn primary" data-act="home">Done</button>' :
       '<button class="btn primary" data-act="next">Next level</button><div class="row"><button class="btn" data-act="retry">Replay</button><button class="btn" data-act="map">Levels</button></div>') + '</div>');
   hud();
-  if (!lv.daily) setTimeout(() => { try { getLevel(G.num + 1); } catch (e) { /* generated on demand later */ } }, 900);
+  if (!lv.daily) prefetchLevel(G.num + 1);
 }
 
 // ---------- Screens ----------
 function showOv(html, full) { OV.innerHTML = html; OV.className = 'show' + (full ? ' full' : ''); }
 function hideScreen() { OV.className = ''; OV.innerHTML = ''; }
 const INTROS = {
-  basics: ['How to play', 'Tap a bus to drive it out of the car park the way its arrow points. It parks in a boarding bay and passengers of the same colour hop on. Board everyone to win!'],
-  sizes: ['Bus sizes', 'Buses come in three sizes: small with 4 seats, medium with 6 and large with 10.'],
+  basics: ['How to play', 'Tap a bus to drive it out of the car park the way its arrow points. It goes round to a boarding bay, and passengers of the same colour walking round the loop hop on. Board everyone to win!'],
+  sizes: ['Bus sizes', 'Buses come in three sizes: small with 12 seats, medium with 18 and large with 30.'],
   barrier: ['Barriers', 'Cones never move. Buses can\'t drive through them, so plan a different order.'],
   mystery: ['Mystery buses', 'Grey buses hide their colour. It is revealed when a bus next to them drives away.'],
   lock: ['Locked buses', 'A padlocked bus can\'t move until the bus carrying the matching numbered key has left the car park.'],
   frozen: ['Frozen buses', 'Ice holds this bus in place. The number shows how many other buses must leave before it thaws.'],
   tunnel: ['Tunnels', 'A tunnel sends out a new bus whenever the space in front of it is clear. The bubble shows the colour coming next.'],
   bays4: ['Fewer bays', 'This level only has 4 boarding bays. Use them wisely!'],
-  mysteryPass: ['Mystery passengers', 'Some passengers are hidden until they reach the front three places in the queue.'],
+  mysteryPass: ['Mystery passengers', 'Some people in the waiting crowd are hidden. You see their colour once they step onto the loop.'],
   moveLimit: ['Move limit', 'This level has a move limit. Every tap counts, including bumps!'],
   hard: ['Hard level', 'Red-badge levels need most of your bays at once. Think ahead! Bigger coin reward and a bonus booster.'],
   super: ['Super Hard level', 'These need every single bay and careful planning. Triple coins and two bonus boosters!'],
@@ -1540,7 +1805,6 @@ function featuresOf(lv) {
   if (lv.buses.some(b => b.lock)) f.push('lock');
   if (lv.buses.some(b => b.frozen)) f.push('frozen');
   if (lv.tunnels.length) f.push('tunnel');
-  if (lv.bays < 5) f.push('bays4');
   if (lv.hidden.length) f.push('mysteryPass');
   if (lv.moveLimit) f.push('moveLimit');
   if (lv.tier === 'hard') f.push('hard');
@@ -1577,10 +1841,11 @@ function runIntros(keys, done) {
 function startLevel(n) {
   G.mode = 'level'; G.num = n; G.active = false;
   showOv('<div class="card"><h2>Level ' + n + '</h2><div class="spinner"></div><p>Building the car park…</p></div>');
-  setTimeout(() => {
-    let lv; try { lv = getLevel(n); } catch (e) { showOv('<div class="card"><h2>Sorry</h2><p>That level could not be built: ' + e.message + '</p><button class="btn" data-act="home">Home</button></div>'); return; }
-    G.lv = lv; runIntros(featuresOf(lv), beginLevel);
-  }, 40);
+  setTimeout(() => getLevelAsync(n, lv => {
+    if (G.mode !== 'level' || G.num !== n) return;
+    if (!lv) { showOv('<div class="card"><h2>Sorry</h2><p>That level could not be built.</p><button class="btn" data-act="home">Home</button></div>'); return; }
+    G.lv = lv; runIntros(featuresOf(lv), () => { beginLevel(); prefetchLevel(n + 1); });
+  }), 40);
 }
 function startDaily() {
   const d = todayStr(); G.mode = 'daily'; G.num = 0; G.active = false;

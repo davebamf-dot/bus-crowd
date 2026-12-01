@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <!-- No network access at all: no fetch, no XHR, no external scripts, fonts or images. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; worker-src blob:; form-action 'none'; base-uri 'none'">
 <meta name="theme-color" content="#2563eb">
 <meta name="description" content="Bus Crowd: an offline colour-matching traffic puzzle. No adverts, no purchases, no tracking.">
 <title>Bus Crowd</title>
@@ -25,7 +25,7 @@
   <div id="overlay" role="dialog" aria-modal="true"></div>
   <div id="toast" role="status" aria-live="polite"></div>
 </div>
-<script>
+<script id="core">
 /*CORE*/
 </script>
 <script>

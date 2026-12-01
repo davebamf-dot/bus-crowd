@@ -9,7 +9,7 @@ const SHOTS = process.env.SHOTS || '/tmp';
   const errors = [], requests = [];
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   page.on('console', m => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
-  page.on('request', r => { if (!r.url().startsWith('file:') && !r.url().startsWith('data:')) requests.push(r.url()); });
+  page.on('request', r => { if (!/^(file|data|blob):/.test(r.url())) requests.push(r.url()); });
   await page.goto('file://' + path.resolve(__dirname, '../index.html'));
   await page.waitForTimeout(400);
   await page.screenshot({ path: SHOTS + '/home.png' });
@@ -31,7 +31,7 @@ const SHOTS = process.env.SHOTS || '/tmp';
       await page.waitForTimeout(120);
       if (shot && step === 3) await page.screenshot({ path: SHOTS + '/level' + n + '-mid.png' });
     }
-    for (let w = 0; w < 40; w++) { await page.waitForTimeout(250); if (await page.evaluate(() => G.endShown)) break; }
+    for (let w = 0; w < 120; w++) { await page.waitForTimeout(250); if (await page.evaluate(() => G.endShown)) break; }
     await page.waitForTimeout(800);
     const res = await page.evaluate(() => ({ unlocked: SAVE.unlocked, coins: SAVE.coins, stars: SAVE.stars[G.num], end: G.pendingEnd, moves: G.moves, min: G.S.n, card: OV.innerText.replace(/\n+/g,' / ').slice(0, 90) }));
     if (shot) await page.screenshot({ path: SHOTS + '/level' + n + '-end.png' });
